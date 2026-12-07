@@ -44,6 +44,10 @@ hakimi-remote/
 ├── AGENTS.md                        # 本工程指南
 ├── README.md                        # 用户配置与使用文档
 ├── package.json                     # Node 测试与网关本地运行脚本
+├── scripts/
+│   └── build-release-manifest.js    # 生成 GitHub Release latest.json（含 SHA-256）
+├── .github/workflows/
+│   └── release.yml                  # 打 v* tag 自动测试、签名构建 APK 并发布 Release
 ├── gateway/
 │   ├── gateway.js                   # 独立单文件只读回环伴侣网关（唯一源文件）
 │   └── gateway.test.js              # 基于 node:test 的网关单元测试
@@ -60,13 +64,15 @@ hakimi-remote/
             │   ├── res/layout/activity_main.xml         # 配置与密钥管理页
             │   ├── res/layout/activity_web_workspace.xml # 全屏 WebView + 可拖动「哈」悬浮球
             │   └── java/com/hakimi/remote/
-            │       ├── ConfigStore.kt                   # SharedPreferences 配置与 JSON 一键导入
+            │       ├── ConfigStore.kt                   # SharedPreferences 配置、JSON 导入与更新源仓库
             │       ├── KeyGenUtil.kt                    # BouncyCastle Ed25519 密钥生成与 JSch 算法覆盖
+            │       ├── AppUpdater.kt                    # 零 api.github.com 限流的 GitHub Releases 检测、SHA-256 校验与安装
             │       ├── SshTunnelService.kt              # 前台保活服务、双跳 SSH、网关自动同步与探活
-            │       ├── MainActivity.kt                  # 主配置界面与状态日志
+            │       ├── MainActivity.kt                  # 主配置界面、更新横幅与状态日志
             │       └── WebWorkspaceActivity.kt          # WebView 容器、缩放视口预设、文件选择与 Insets 适配
             └── test/java/com/hakimi/remote/
-                └── KeyGenUtilTest.kt                    # Ed25519 密钥生成、重载与 JSch 签名单元测试
+                ├── KeyGenUtilTest.kt                    # Ed25519 密钥生成、重载与 JSch 签名单元测试
+                └── AppUpdaterTest.kt                    # 更新源校验、版本号比较、重定向与 manifest 解析单测
 ```
 
 ---
@@ -118,3 +124,6 @@ adb shell cat /proc/net/unix | grep webview_devtools_remote
    - `android/app/build.gradle.kts` 中为 `*Assets` 任务声明 `dependsOn(syncGatewayAssets)` 时，必须排除 `it.name != "syncGatewayAssets"`，避免自我循环依赖。
 7. **ASAR 缓存自清理与版本跟随**
    - 网关按 `app.asar` 的 `${size}-${mtimeMs}` 切分 `~/.hakimi-remote/asar-cache/<sig>/`，并在新缓存就绪后自动删除旧缓存目录；目标 Mac 升级 `哈基米.app` 后网关会自动加载新版汉化词典与渲染模块，不会囤积磁盘。
+8. **应用内更新安全与零限流约束**
+   - `AppUpdater.kt` 禁止调用 `api.github.com`（易触发共享 IP 60 次/小时限流），必须仅请求 GitHub Releases 公开静态端点（`releases/latest/download/latest.json` 及 `releases/latest` `302 Location` 回退）。
+   - 下载与重定向每一跳都必须通过 `isAllowedDownloadUrl()` 校验为 HTTPS 且命中 GitHub 官方白名单域名；若 manifest 提供 `sha256`，下载完成后必须强校验通过才允许调起 `FileProvider` 安装，失败立即删除临时文件；每次启动通过 `cleanupCachedApks()` 清理旧安装包缓存。

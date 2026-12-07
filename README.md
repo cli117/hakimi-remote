@@ -29,6 +29,7 @@
 - **与 `antigravity-hakimi` 主仓零耦合**：网关运行时仅以**只读**方式从 `/Applications/哈基米.app/Contents/Resources/app.asar` 提取汉化词典、Context Meter、Markdown 单波浪线修复与额度采集模块，绝不改动任何 `.app` 包。
 - **目标 Mac 零配置自动部署**：APK 编译时已内置 `gateway/gateway.js` 与其 SHA-256 哈希；手机连上目标 Mac 后若检测到网关未启动或版本过期，自动经 SSH 原子同步到 `~/.hakimi-remote/gateway.js` 并后台拉起。
 - **安全边界清晰**：网关仅绑定 `127.0.0.1`（不向局域网/公网暴露端口），强制校验 loopback `Host` 头，通信全程走 Ed25519 加密 SSH 隧道，不修改提示词、不拦截模型外发请求。
+- **应用内一键更新（GitHub Releases）**：APK 仅约 9 MB，直接整包更新无需差分；通过 GitHub Releases 公开静态地址（`releases/latest/download/latest.json` 及 `302 Location` 回退，零 `api.github.com` 限流）检测新版本，下载时做 SHA-256 校验后调起系统安装器无缝覆盖安装（保留已保存密钥与配置）。
 - **移动端深度适配**：支持 Android 15 全面屏/状态栏/输入法避让、右侧可拖动「**哈**」悬浮球切换 **自适应 / 平板宽屏 (780px) / 桌面全景 (1180px)** 视图、前台服务保活、顶栏圆环防遮挡标题与向下展开的快捷键弹窗。
 
 ---
@@ -123,6 +124,38 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
   - 上下文占比环：点击打开 Context Meter 面板查看当前会话上下文用量与 Token 历史。
 - **上传图片 / 文件**：聊天输入框点 `+` 可直接调用 Android 系统文件选择器上传图片或文件到目标 Mac 会话中。
 - **后台保活**：连接建立后会显示一条常驻通知「哈基米远程 SSH 隧道」；如需长时间切后台不掉线，建议在手机系统设置中将本 App 的电池策略设为「无限制」。
+
+---
+
+## 应用内更新与发布新版本
+
+### 手机端更新
+- **自动提示**：打开「哈基米远程」首页时后台静默检查最新 GitHub Release，发现新版本会在顶部展示更新提示条。
+- **手动检查**：点击首页右上角「**检查更新**」（或工作区右侧「**哈**」悬浮球 →「检查应用更新」），确认后即带进度条下载、自动校验 SHA-256 并调起系统安装器覆盖安装（**密钥与连接配置全部保留**）。
+- **切换更新源仓库**：长按首页右上角「**检查更新**」（或在导入 JSON 中添加 `"updateRepo": "owner/repo"`）即可修改对应的 GitHub 仓库。
+- **首次安装权限**：首次在 App 内安装新版本时，系统会引导开启一次「允许来自此来源的应用」，授权返回后自动继续安装。
+
+### 仓库发版（GitHub Actions 自动构建）
+仓库已内置 [.github/workflows/release.yml](./.github/workflows/release.yml) 与 [scripts/build-release-manifest.js](./scripts/build-release-manifest.js)：
+
+1. **配置固定签名证书（推荐，确保后续覆盖安装不报签名冲突）**：
+   ```bash
+   # 仅首次执行：生成一把本地 Release Keystore（切勿提交到 git！）
+   keytool -genkeypair -v -keystore hakimi-release.jks \
+     -alias hakimi -keyalg RSA -keysize 2048 -validity 10000
+   base64 -i hakimi-release.jks | pbcopy
+   ```
+   在 GitHub 仓库 **Settings → Secrets and variables → Actions** 中新增 4 个 Secret：
+   - `HAKIMI_KEYSTORE_BASE64`（上一步复制的 base64）
+   - `HAKIMI_KEYSTORE_PASSWORD`
+   - `HAKIMI_KEY_ALIAS`（例如 `hakimi`）
+   - `HAKIMI_KEY_PASSWORD`
+2. **打 Tag 自动发版**：
+   ```bash
+   git tag v1.2.0
+   git push origin v1.2.0
+   ```
+   Actions 会自动跑通网关与 Android 单测、编译签名 APK、生成含 SHA-256 的 `latest.json` 并发布到 GitHub Releases；用户打开手机 App 即可收到更新提示并一键更新。
 
 ---
 

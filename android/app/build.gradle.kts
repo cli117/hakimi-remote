@@ -26,6 +26,19 @@ val syncGatewayAssets = tasks.register("syncGatewayAssets") {
     }
 }
 
+val appVersionName = (project.findProperty("hakimiVersionName") as String?)?.trim().takeUnless { it.isNullOrEmpty() } ?: "1.2.0"
+val appVersionCode = (project.findProperty("hakimiVersionCode") as String?)?.trim()?.toIntOrNull() ?: 3
+val defaultUpdateRepo = (project.findProperty("hakimiUpdateRepo") as String?)?.trim().takeUnless { it.isNullOrEmpty() } ?: "cli117/hakimi-remote"
+
+val releaseKeystorePath = System.getenv("HAKIMI_KEYSTORE_PATH")?.trim().orEmpty()
+val releaseKeystorePassword = System.getenv("HAKIMI_KEYSTORE_PASSWORD").orEmpty()
+val releaseKeyAlias = System.getenv("HAKIMI_KEY_ALIAS")?.trim().orEmpty()
+val releaseKeyPassword = System.getenv("HAKIMI_KEY_PASSWORD").orEmpty()
+val hasReleaseSigning = releaseKeystorePath.isNotEmpty() &&
+    file(releaseKeystorePath).isFile &&
+    releaseKeystorePassword.isNotEmpty() &&
+    releaseKeyAlias.isNotEmpty()
+
 android {
     namespace = "com.hakimi.remote"
     compileSdk = 35
@@ -34,14 +47,34 @@ android {
         applicationId = "com.hakimi.remote"
         minSdk = 26
         targetSdk = 35
-        versionCode = 2
-        versionName = "1.1.0"
+        versionCode = appVersionCode
+        versionName = appVersionName
+        buildConfigField("String", "DEFAULT_UPDATE_REPO", "\"$defaultUpdateRepo\"")
+    }
+
+    signingConfigs {
+        if (hasReleaseSigning) {
+            create("release") {
+                storeFile = file(releaseKeystorePath)
+                storePassword = releaseKeystorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword.ifEmpty { releaseKeystorePassword }
+            }
+        }
     }
 
     buildTypes {
         release {
+            // Keep R8 disabled so JSch/BouncyCastle reflective algorithm classes stay intact (~9MB APK)
             isMinifyEnabled = false
+            if (hasReleaseSigning) {
+                signingConfig = signingConfigs.getByName("release")
+            }
         }
+    }
+
+    buildFeatures {
+        buildConfig = true
     }
 
     compileOptions {
@@ -82,4 +115,5 @@ dependencies {
     implementation("com.github.mwiede:jsch:0.2.23")
     implementation("org.bouncycastle:bcprov-jdk18on:1.78.1")
     testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303")
 }

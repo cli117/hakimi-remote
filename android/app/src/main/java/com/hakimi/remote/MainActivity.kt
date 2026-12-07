@@ -40,8 +40,11 @@ class MainActivity : AppCompatActivity() {
     private lateinit var etTargetPort: EditText
     private lateinit var etTargetUser: EditText
     private lateinit var etGatewayPort: EditText
+    private lateinit var cardUpdateBanner: View
+    private lateinit var tvUpdateBannerText: TextView
 
     private var autoOpenOnConnect = false
+    private var availableRelease: ReleaseInfo? = null
 
     private val tunnelListener: (TunnelSnapshot) -> Unit = { snap ->
         runOnUiThread { renderSnapshot(snap) }
@@ -78,6 +81,29 @@ class MainActivity : AppCompatActivity() {
         etTargetPort = findViewById(R.id.etTargetPort)
         etTargetUser = findViewById(R.id.etTargetUser)
         etGatewayPort = findViewById(R.id.etGatewayPort)
+        cardUpdateBanner = findViewById(R.id.cardUpdateBanner)
+        tvUpdateBannerText = findViewById(R.id.tvUpdateBannerText)
+        val tvStatusSub = findViewById<TextView>(R.id.tvStatusSub)
+        tvStatusSub.text = "v${BuildConfig.VERSION_NAME} · 双跳 SSH 直连 Mac 哈基米.app"
+
+        AppUpdater.cleanupCachedApks(this)
+
+        val btnCheckUpdate = findViewById<MaterialButton>(R.id.btnCheckUpdate)
+        btnCheckUpdate.setOnClickListener {
+            AppUpdater.checkAndPrompt(this, silent = false)
+        }
+        btnCheckUpdate.setOnLongClickListener {
+            showEditUpdateRepoDialog()
+            true
+        }
+        cardUpdateBanner.setOnClickListener {
+            val rel = availableRelease
+            if (rel != null) {
+                AppUpdater.showUpdatePromptDialog(this, rel)
+            } else {
+                AppUpdater.checkAndPrompt(this, silent = false)
+            }
+        }
 
         swUseJump.setOnCheckedChangeListener { _, checked ->
             layoutJumpSection.visibility = if (checked) View.VISIBLE else View.GONE
@@ -110,6 +136,52 @@ class MainActivity : AppCompatActivity() {
         }
 
         populateForm(store.load())
+        runSilentStartupUpdateCheck()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        AppUpdater.resumePendingInstallIfPermitted(this)
+    }
+
+    private fun runSilentStartupUpdateCheck() {
+        AppUpdater.checkAsync(applicationContext) { result ->
+            if (result is UpdateCheckResult.UpdateAvailable) {
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    availableRelease = result.release
+                    tvUpdateBannerText.text = "发现新版本 v${result.release.versionName}（当前 v${BuildConfig.VERSION_NAME}）"
+                    cardUpdateBanner.visibility = View.VISIBLE
+                }
+            }
+        }
+    }
+
+    private fun showEditUpdateRepoDialog() {
+        val curRepo = store.load().updateRepo
+        val et = EditText(this).apply {
+            hint = "owner/repo（如 cli117/hakimi-remote）"
+            setText(curRepo)
+            isSingleLine = true
+        }
+        val wrap = LinearLayout(this).apply {
+            setPadding(48, 24, 48, 8)
+            addView(et)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("GitHub Release 更新源")
+            .setView(wrap)
+            .setPositiveButton("保存") { _, _ ->
+                try {
+                    val norm = AppUpdater.normalizeRepo(et.text.toString())
+                    store.saveUpdateRepo(norm)
+                    Toast.makeText(this, "已更新仓库源：$norm", Toast.LENGTH_SHORT).show()
+                } catch (e: Throwable) {
+                    Toast.makeText(this, e.message ?: "格式无效", Toast.LENGTH_LONG).show()
+                }
+            }
+            .setNegativeButton("取消", null)
+            .show()
     }
 
     override fun onStart() {

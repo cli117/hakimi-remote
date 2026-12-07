@@ -225,12 +225,18 @@ class WebWorkspaceActivity : AppCompatActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        AppUpdater.resumePendingInstallIfPermitted(this)
+    }
+
     private fun showQuickMenu() {
         val curPreset = store.load().zoomPreset
         val presetLabels = arrayOf("自适应视图", "平板宽屏 (780px)", "桌面全景 (1180px)")
         val items = arrayOf(
             "切换视图（当前：${presetLabels[curPreset.coerceIn(0, 2)]}）",
             "刷新页面",
+            "检查应用更新 (v${BuildConfig.VERSION_NAME})",
             "返回配置页（保持后台隧道）",
             "断开 SSH 隧道并退出"
         )
@@ -244,8 +250,9 @@ class WebWorkspaceActivity : AppCompatActivity() {
                         Toast.makeText(this, "已切换为：${presetLabels[next]}", Toast.LENGTH_SHORT).show()
                     }
                     1 -> webView.reload()
-                    2 -> finish()
-                    3 -> {
+                    2 -> AppUpdater.checkAndPrompt(this, silent = false)
+                    3 -> finish()
+                    4 -> {
                         SshTunnelService.stopTunnel(this)
                         finish()
                     }

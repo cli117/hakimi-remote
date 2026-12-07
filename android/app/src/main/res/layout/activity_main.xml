@@ -47,11 +47,62 @@
                     android:id="@+id/tvStatusSub"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:text="经 CN Devbox 双跳 SSH 直连公司 Mac 哈基米.app"
+                    android:text="经中转双跳 SSH 直连公司 Mac 哈基米.app"
                     android:textColor="#94A3B8"
                     android:textSize="12sp" />
             </LinearLayout>
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btnCheckUpdate"
+                style="@style/Widget.Material3.Button.TextButton"
+                android:layout_width="wrap_content"
+                android:layout_height="36dp"
+                android:minWidth="0dp"
+                android:paddingHorizontal="8dp"
+                android:text="检查更新"
+                android:textColor="#60A5FA"
+                android:textSize="12sp" />
         </LinearLayout>
+
+        <!-- Update Available Banner (Hidden until new GitHub Release found) -->
+        <com.google.android.material.card.MaterialCardView
+            android:id="@+id/cardUpdateBanner"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginBottom="10dp"
+            android:visibility="gone"
+            app:cardBackgroundColor="#172554"
+            app:cardCornerRadius="12dp"
+            app:strokeColor="#3B82F6"
+            app:strokeWidth="1dp">
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:paddingHorizontal="12dp"
+                android:paddingVertical="10dp">
+
+                <TextView
+                    android:id="@+id/tvUpdateBannerText"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:text="发现新版本"
+                    android:textColor="#DBEAFE"
+                    android:textSize="13sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="去更新 ›"
+                    android:textColor="#60A5FA"
+                    android:textSize="12.5sp"
+                    android:textStyle="bold" />
+            </LinearLayout>
+        </com.google.android.material.card.MaterialCardView>
 
         <!-- Status Card -->
         <com.google.android.material.card.MaterialCardView
