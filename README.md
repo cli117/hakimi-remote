@@ -157,8 +157,8 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
    - `HAKIMI_KEY_PASSWORD`
 2. **打 Tag 自动发版**：
    ```bash
-   git tag v1.2.0
-   git push origin v1.2.0
+   git tag v1.0.0
+   git push origin v1.0.0
    ```
    Actions 会自动跑通网关与 Android 单测、编译签名 APK、生成含 SHA-256 的 `latest.json` 并发布到 GitHub Releases；用户打开手机 App 即可收到更新提示并一键更新。
 

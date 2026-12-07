@@ -6,10 +6,10 @@
  *
  * Usage:
  *   node scripts/build-release-manifest.js \
- *     --apk dist/hakimi-remote-v1.2.0.apk \
+ *     --apk dist/hakimi-remote-v1.0.0.apk \
  *     --repo cli117/hakimi-remote \
- *     --tag v1.2.0 \
- *     --version-code 3 \
+ *     --tag v1.0.0 \
+ *     --version-code 10000 \
  *     --notes "Release notes" \
  *     --out dist/latest.json
  */
