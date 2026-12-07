@@ -114,6 +114,39 @@ test('patchMeterRendererForCompanion unlocks http on 127.0.0.1 only when __HAKIM
   assert.equal(ctxDesktop.__RAN__, true);
 });
 
+test('patchMeterRendererForCompanion opens shortcuts popover downward when quota card sits near mobile top bar', () => {
+  const snippet = `function positionModelShortcutsPopover() {
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const popWidth = Math.min(296, vw - 24);
+    const rect = anchorRect;
+    let left = rect.right + 8;
+    let bottom = Math.max(12, Math.round(vh - rect.bottom));
+    if (left + popWidth > vw - 12) {
+      left = Math.max(10, Math.min(vw - popWidth - 10, Math.round(rect.left)));
+      bottom = Math.max(12, Math.round(vh - rect.top + 8));
+    }
+    msDom.popover.style.left = \`\${Math.round(left)}px\`;
+    msDom.popover.style.bottom = \`\${Math.max(10, Math.min(vh - 140, bottom))}px\`;
+  }
+  positionModelShortcutsPopover();`;
+
+  const patched = gwMod.patchMeterRendererForCompanion(snippet);
+  assert.match(patched, /__HAKIMI_SHORTCUTS_DOWNWARD_FIX__/);
+
+  const style = {};
+  const ctx = {
+    window: { innerWidth: 384, innerHeight: 784 },
+    anchorRect: { left: 92, right: 372, top: 52, bottom: 210, width: 280, height: 158 },
+    msDom: { popover: { style } },
+  };
+  vm.runInNewContext(patched, ctx);
+  assert.equal(style.top, '218px');
+  assert.equal(style.bottom, 'auto');
+  assert.equal(style.left, '44px');
+  assert.equal(style.maxHeight, '550px');
+});
+
 test('standalone gateway loads read-only from app.asar, exposes gatewayHash, patches meter.js, and guards mobile layout', async () => {
   let mintedCount = 0;
   const mockHub = http.createServer((req, res) => {
@@ -267,6 +300,7 @@ test('read-only ASAR loader works against real installed /Applications/哈基米
     const bundle = gw.resourceLoader.ensureLoaded();
     assert.ok(bundle.i18nBundle.includes('__AGY_I18N_DATA__'));
     assert.ok(bundle.meterBundle.includes('__HAKIMI_COMPANION__'));
+    assert.ok(bundle.meterBundle.includes('__HAKIMI_SHORTCUTS_DOWNWARD_FIX__'));
     assert.ok(bundle.markdownFixScript.length > 50);
     assert.equal(typeof bundle.collectTokenHistoryAsync, 'function');
   } finally {

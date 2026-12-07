@@ -292,15 +292,45 @@ function createHakimiAsarResourceLoader(options = {}) {
  */
 function patchMeterRendererForCompanion(rendererCode) {
   if (typeof rendererCode !== 'string' || !rendererCode) return rendererCode;
-  if (rendererCode.includes('__HAKIMI_COMPANION__')) return rendererCode;
-  const guardRe = /if\s*\(\s*location\.protocol\s*!==\s*(['"])https:\1\s*\|\|\s*location\.hostname\s*!==\s*(['"])127\.0\.0\.1\2\s*\)\s*return\s*;/;
-  if (!guardRe.test(rendererCode)) {
-    return rendererCode;
+  let out = rendererCode;
+  if (!out.includes('__HAKIMI_COMPANION__')) {
+    const guardRe = /if\s*\(\s*location\.protocol\s*!==\s*(['"])https:\1\s*\|\|\s*location\.hostname\s*!==\s*(['"])127\.0\.0\.1\2\s*\)\s*return\s*;/;
+    if (guardRe.test(out)) {
+      out = out.replace(
+        guardRe,
+        "if ((location.protocol !== 'https:' && !(globalThis.__HAKIMI_COMPANION__ === true && location.protocol === 'http:')) || location.hostname !== '127.0.0.1') return;"
+      );
+    }
   }
-  return rendererCode.replace(
-    guardRe,
-    "if ((location.protocol !== 'https:' && !(globalThis.__HAKIMI_COMPANION__ === true && location.protocol === 'http:')) || location.hostname !== '127.0.0.1') return;"
-  );
+  // Mobile companion fix: when quota card is docked near top of viewport, open shortcuts popover downward instead of clipping off the top edge.
+  if (!out.includes('__HAKIMI_SHORTCUTS_DOWNWARD_FIX__')) {
+    const shortcutsPosRe = /if\s*\(\s*left\s*\+\s*popWidth\s*>\s*vw\s*-\s*12\s*\)\s*\{\s*left\s*=\s*Math\.max\(10,\s*Math\.min\(vw\s*-\s*popWidth\s*-\s*10,\s*Math\.round\(rect\.left\)\)\);\s*bottom\s*=\s*Math\.max\(12,\s*Math\.round\(vh\s*-\s*rect\.top\s*\+\s*8\)\);\s*\}\s*msDom\.popover\.style\.left\s*=\s*`\$\{Math\.round\(left\)\}px`;\s*msDom\.popover\.style\.bottom\s*=\s*`\$\{Math\.max\(10,\s*Math\.min\(vh\s*-\s*140,\s*bottom\)\)\}px`;/;
+    if (shortcutsPosRe.test(out)) {
+      out = out.replace(
+        shortcutsPosRe,
+        `/* __HAKIMI_SHORTCUTS_DOWNWARD_FIX__ */
+        if (left + popWidth > vw - 12) {
+          left = Math.max(10, Math.min(vw - popWidth - 10, Math.round((vw - popWidth) / 2)));
+          const spaceBelow = vh - rect.bottom - 16;
+          const spaceAbove = rect.top - 16;
+          if (spaceBelow >= spaceAbove) {
+            const top = Math.max(12, Math.min(vh - 200, Math.round(rect.bottom + 8)));
+            msDom.popover.style.left = \`\${Math.round(left)}px\`;
+            msDom.popover.style.top = \`\${top}px\`;
+            msDom.popover.style.bottom = 'auto';
+            msDom.popover.style.maxHeight = \`\${Math.max(180, vh - top - 16)}px\`;
+            return;
+          }
+          bottom = Math.max(12, Math.round(vh - rect.top + 8));
+        }
+        msDom.popover.style.top = 'auto';
+        msDom.popover.style.maxHeight = '';
+        msDom.popover.style.left = \`\${Math.round(left)}px\`;
+        msDom.popover.style.bottom = \`\${Math.max(10, Math.min(vh - 140, bottom))}px\`;`
+      );
+    }
+  }
+  return out;
 }
 
 // ---------------------------------------------------------------------------
