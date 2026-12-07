@@ -206,7 +206,7 @@ class SshTunnelService : Service() {
                 "哈基米 SSH 隧道保活",
                 NotificationManager.IMPORTANCE_LOW
             )
-            ch.description = "保持远程连接公司 Mac 哈基米.app 的加密 SSH 隧道不断线"
+            ch.description = "保持远程连接目标 Mac 哈基米.app 的加密 SSH 隧道不断线"
             nm?.createNotificationChannel(ch)
         }
     }
@@ -236,13 +236,13 @@ class SshTunnelService : Service() {
             return
         }
         if (cfg.useJumpHost && (cfg.jumpHost.isBlank() || cfg.jumpUser.isBlank())) {
-            disconnectInternal("请填写中转 CN Devbox 地址与用户名", isError = true)
+            disconnectInternal("请填写中转机地址与用户名", isError = true)
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
             return
         }
         if (cfg.targetHost.isBlank() || cfg.targetUser.isBlank()) {
-            disconnectInternal("请填写目标公司 Mac 地址与用户名", isError = true)
+            disconnectInternal("请填写目标 Mac 地址与用户名", isError = true)
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
             return
@@ -268,7 +268,7 @@ class SshTunnelService : Service() {
             if (cfg.useJumpHost) {
                 publish(
                     phase = TunnelPhase.CONNECTING,
-                    message = "第 1 跳：连接 CN Devbox (${cfg.jumpHost}:${cfg.jumpPort})…",
+                    message = "第 1 跳：连接中转机 (${cfg.jumpHost}:${cfg.jumpPort})…",
                     logLine = "Hop 1 -> ${cfg.jumpUser}@${cfg.jumpHost}:${cfg.jumpPort}"
                 )
                 val js = jsch.getSession(cfg.jumpUser, cfg.jumpHost, cfg.jumpPort).apply {
@@ -287,10 +287,15 @@ class SshTunnelService : Service() {
                 connectTargetPort = cfg.targetPort
             }
 
+            val targetStepMsg = if (cfg.useJumpHost) {
+                "第 2 跳：连接目标 Mac (${cfg.targetUser})…"
+            } else {
+                "正在直连目标 Mac (${cfg.targetUser}@$connectTargetHost:$connectTargetPort)…"
+            }
             publish(
                 phase = TunnelPhase.CONNECTING,
-                message = "第 2 跳：连接公司 Mac (${cfg.targetUser})…",
-                logLine = "Hop 2 -> ${cfg.targetUser}@$connectTargetHost:$connectTargetPort"
+                message = targetStepMsg,
+                logLine = "${if (cfg.useJumpHost) "Hop 2" else "Direct"} -> ${cfg.targetUser}@$connectTargetHost:$connectTargetPort"
             )
             val ts = jsch.getSession(cfg.targetUser, connectTargetHost, connectTargetPort).apply {
                 setConfig(sshProps)
@@ -301,7 +306,7 @@ class SshTunnelService : Service() {
             targetSession = ts
 
             val localPort = ts.setPortForwardingL("127.0.0.1", 0, "127.0.0.1", cfg.remoteGatewayPort)
-            publish(logLine = "端口映射就绪：127.0.0.1:$localPort -> 公司 Mac 127.0.0.1:${cfg.remoteGatewayPort}")
+            publish(logLine = "端口映射就绪：127.0.0.1:$localPort -> 目标 Mac 127.0.0.1:${cfg.remoteGatewayPort}")
 
             var health = probeGatewayHealth(localPort)
             val bundled = loadBundledGateway()
@@ -314,9 +319,9 @@ class SshTunnelService : Service() {
                     throw IllegalStateException("APK 内置伴侣网关缺失，请重新编译安装包")
                 }
                 val actionLabel = if (health == null) {
-                    "公司 Mac 网关未运行，正在自动同步并启动内置网关…"
+                    "目标 Mac 网关未运行，正在自动同步并启动内置网关…"
                 } else {
-                    "检测到网关更新，正在自动同步并重启公司 Mac 伴侣网关…"
+                    "检测到网关更新，正在自动同步并重启目标 Mac 伴侣网关…"
                 }
                 publish(
                     phase = TunnelPhase.CONNECTING,
@@ -337,20 +342,20 @@ class SshTunnelService : Service() {
             }
 
             if (health == null) {
-                throw IllegalStateException("SSH 隧道已通，但公司 Mac 127.0.0.1:${cfg.remoteGatewayPort} 伴侣网关无响应，请查看公司 Mac /tmp/hakimi-remote-gateway.log")
+                throw IllegalStateException("SSH 隧道已通，但目标 Mac 127.0.0.1:${cfg.remoteGatewayPort} 伴侣网关无响应，请查看目标 Mac /tmp/hakimi-remote-gateway.log")
             }
 
             if (!health.optBoolean("asarReady", true)) {
-                publish(logLine = "提示：公司 Mac 尚未找到 /Applications/哈基米.app/Contents/Resources/app.asar")
+                publish(logLine = "提示：目标 Mac 尚未找到 /Applications/哈基米.app/Contents/Resources/app.asar")
             }
 
-            val hostLabel = health.optString("hostname", "公司 Mac")
+            val hostLabel = health.optString("hostname", "目标 Mac")
             val lsVer = health.optString("lsVersion", "")
             val hubAlive = health.optBoolean("hubAlive", false)
             val statusMsg = if (hubAlive) {
                 "已连接 $hostLabel (哈基米 v$lsVer)"
             } else {
-                "已连上网关 $hostLabel（等待公司 Mac 启动 哈基米.app）"
+                "已连上网关 $hostLabel（等待目标 Mac 启动 哈基米.app）"
             }
 
             updateNotification(statusMsg)
@@ -438,7 +443,7 @@ class SshTunnelService : Service() {
             val uploadOut = BufferedReader(InputStreamReader(inStream, Charsets.UTF_8)).use { it.readText().trim() }
             publish(logLine = "网关脚本同步结果：$uploadOut (${gatewayBytes.size} bytes)")
             if (!uploadOut.contains("UPLOAD_OK")) {
-                throw IllegalStateException("同步网关脚本到公司 Mac 失败：$uploadOut")
+                throw IllegalStateException("同步网关脚本到目标 Mac 失败：$uploadOut")
             }
         } finally {
             try { uploadCh?.disconnect() } catch (_: Throwable) {}
@@ -469,7 +474,7 @@ class SshTunnelService : Service() {
             val startOut = BufferedReader(InputStreamReader(inStream, Charsets.UTF_8)).use { it.readText().trim() }
             publish(logLine = "远端网关重启结果：$startOut")
             if (startOut.contains("MISSING_NODE")) {
-                throw IllegalStateException("公司 Mac 未检测到 Node.js，请确认已安装 Node >= 22.4")
+                throw IllegalStateException("目标 Mac 未检测到 Node.js，请确认已安装 Node >= 22.4")
             }
         } finally {
             try { startCh?.disconnect() } catch (_: Throwable) {}

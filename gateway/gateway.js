@@ -241,7 +241,7 @@ function createHakimiAsarResourceLoader(options = {}) {
 
     assertNotOfficialAntigravityPath(asarPath, 'read');
     if (!fs.existsSync(asarPath)) {
-      throw new Error(`未找到 ${asarPath}，请先在公司 Mac 安装 哈基米.app`);
+      throw new Error(`未找到 ${asarPath}，请先在目标 Mac 安装 哈基米.app`);
     }
     const st = fs.statSync(asarPath);
     const sig = `${st.size}-${Math.trunc(st.mtimeMs)}`;
@@ -479,7 +479,7 @@ async function mintBootstrapTokenForHub(hub) {
 
 async function callHubRpc(hub, method, body = {}) {
   if (!hub || !hub.httpPort || !hub.csrfToken) {
-    throw new Error('公司 Mac 哈基米服务尚未就绪');
+    throw new Error('目标 Mac 哈基米服务尚未就绪');
   }
   const res = await httpRequestLocal(
     hub.httpPort,
@@ -743,7 +743,7 @@ function createCompanionGatewayServer(options = {}) {
   }
 
   function sendOfflinePage(res, detail) {
-    const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/><title>哈基米伴侣网关</title><style>body{font-family:-apple-system,BlinkMacSystemFont,sans-serif;background:#0f172a;color:#e2e8f0;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:20px;box-sizing:border-box}.card{max-width:420px;background:#1e293b;border:1px solid #334155;border-radius:16px;padding:24px}h1{margin:0 0 12px;font-size:18px;color:#fff}p{margin:0 0 14px;font-size:14px;line-height:1.6;color:#94a3b8}button{background:#3b82f6;color:#fff;border:0;border-radius:10px;padding:10px 18px;font-size:14px;font-weight:600;cursor:pointer}</style></head><body><div class="card"><h1>未检测到运行中的 哈基米.app</h1><p>${String(detail || '请先确认公司 Mac 上已打开 哈基米.app，然后点下方重试。').replace(/[<>&]/g, '')}</p><button onclick="location.reload()">重新连接</button></div></body></html>`;
+    const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/><title>哈基米伴侣网关</title><style>body{font-family:-apple-system,BlinkMacSystemFont,sans-serif;background:#0f172a;color:#e2e8f0;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:20px;box-sizing:border-box}.card{max-width:420px;background:#1e293b;border:1px solid #334155;border-radius:16px;padding:24px}h1{margin:0 0 12px;font-size:18px;color:#fff}p{margin:0 0 14px;font-size:14px;line-height:1.6;color:#94a3b8}button{background:#3b82f6;color:#fff;border:0;border-radius:10px;padding:10px 18px;font-size:14px;font-weight:600;cursor:pointer}</style></head><body><div class="card"><h1>未检测到运行中的 哈基米.app</h1><p>${String(detail || '请先确认目标 Mac 上已打开 哈基米.app，然后点下方重试。').replace(/[<>&]/g, '')}</p><button onclick="location.reload()">重新连接</button></div></body></html>`;
     res.writeHead(503, {
       'Content-Type': 'text/html; charset=utf-8',
       'Cache-Control': 'no-store',

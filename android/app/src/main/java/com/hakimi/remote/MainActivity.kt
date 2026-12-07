@@ -84,7 +84,7 @@ class MainActivity : AppCompatActivity() {
         cardUpdateBanner = findViewById(R.id.cardUpdateBanner)
         tvUpdateBannerText = findViewById(R.id.tvUpdateBannerText)
         val tvStatusSub = findViewById<TextView>(R.id.tvStatusSub)
-        tvStatusSub.text = "v${BuildConfig.VERSION_NAME} · 双跳 SSH 直连 Mac 哈基米.app"
+        tvStatusSub.text = "v${BuildConfig.VERSION_NAME} · SSH 远程直连目标 Mac 哈基米.app"
 
         AppUpdater.cleanupCachedApks(this)
 
@@ -227,13 +227,14 @@ class MainActivity : AppCompatActivity() {
 
     private fun saveFormToStore(): TunnelConfig {
         val prev = store.load()
+        val useJump = swUseJump.isChecked
         val updated = prev.copy(
-            useJumpHost = swUseJump.isChecked,
+            useJumpHost = useJump,
             jumpHost = etJumpHost.text.toString().trim(),
             jumpPort = etJumpPort.text.toString().toIntOrNull() ?: 22,
             jumpUser = etJumpUser.text.toString().trim(),
-            targetHost = etTargetHost.text.toString().trim().ifEmpty { "127.0.0.1" },
-            targetPort = etTargetPort.text.toString().toIntOrNull() ?: 2222,
+            targetHost = etTargetHost.text.toString().trim().ifEmpty { if (useJump) "127.0.0.1" else "" },
+            targetPort = etTargetPort.text.toString().toIntOrNull() ?: (if (useJump) 2222 else 22),
             targetUser = etTargetUser.text.toString().trim(),
             remoteGatewayPort = etGatewayPort.text.toString().toIntOrNull() ?: 18080,
             autoStartGateway = swAutoStartGw.isChecked
@@ -263,7 +264,7 @@ class MainActivity : AppCompatActivity() {
         if (prev.privateKeyPem.isNotBlank()) {
             AlertDialog.Builder(this)
                 .setTitle("覆盖已有密钥？")
-                .setMessage("当前已保存密钥，重新生成后需要把新公钥重新写入 CN Devbox 与公司 Mac。")
+                .setMessage("当前已保存密钥，重新生成后需要把新公钥重新写入目标 Mac（以及已启用的中转机）。")
                 .setPositiveButton("重新生成") { _, _ -> doGen() }
                 .setNegativeButton("取消", null)
                 .show()
@@ -326,7 +327,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun showImportJsonDialog() {
         val et = EditText(this).apply {
-            hint = "{\"jumpHost\":\"10.0.0.10\",\"jumpUser\":\"...\",\"targetPort\":2222}"
+            hint = "{\"useJumpHost\":false,\"targetHost\":\"192.168.1.10\",\"targetPort\":22,\"targetUser\":\"...\"}"
             minLines = 4
             maxLines = 8
         }

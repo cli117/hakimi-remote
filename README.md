@@ -6,22 +6,26 @@
 
 ---
 
+## 连接模式 2 选 1（直连优先、中转按需）
+
+| 模式 | 适用场景 | 是否需要中转机 | 目标 Mac 额外配置 |
+| --- | --- | --- | --- |
+| **模式 A：单跳直连（默认推荐）** | 手机与目标 Mac 在同一局域网、或通过 Tailscale / ZeroTier / WireGuard 等组网工具可直接 SSH 连通 | **不需要**（零中转） | 仅需开启 macOS「远程登录（SSH）」 |
+| **模式 B：双跳中转 + 反向隧道（按需）** | 手机无法直接 SSH 目标 Mac（例如公司/办公内网开启终端隔离，或跨网无公网直连路由） | **按需选用**一台可 SSH 的中转机 / Jump Host（如云主机、内网开发机 / Devbox 等，**Devbox 并非必选**） | 开启「远程登录」并在目标 Mac 保持一条到中转机的反向 SSH 隧道 |
+
+---
+
 ## 工作原理与架构
 
 ```text
-+-----------------------+    SSH Hop 1 (可选)    +-----------------------+
-|  Android 手机 / 平板   | =====================> |   中转机 / Devbox     |
-|  哈基米远程 App        |    Ed25519 公钥加密    |  127.0.0.1:2222 (反向) |
-|  WebView              |                        +-----------+-----------+
-|  http://127.0.0.1:随机 |                                    | SSH Hop 2
-+-----------+-----------+                                    v
-            |                              +------------------------------------+
-            |  SSH -L 本地端口转发          |          目标 Mac (macOS)           |
-            +----------------------------> |  ~/.hakimi-remote/gateway.js       |
-                                           |  仅监听 127.0.0.1:18080 (自动部署)  |
-                                           |    ├─ 只读加载 哈基米.app/app.asar  |
-                                           |    └─ 代理活体 language_server Hub  |
-                                           +------------------------------------+
+模式 A（默认单跳直连）：
+  Android 手机 / 平板 ══(Ed25519 SSH -L)══▶ 目标 Mac (127.0.0.1:18080 伴侣网关 ──▶ 哈基米.app)
+
+模式 B（按需双跳中转）：
+  Android 手机 / 平板 ══(Hop 1 SSH)══▶ 中转机 / Jump Host (127.0.0.1:2222 反向隧道)
+                                               │ (Hop 2 SSH -L)
+                                               ▼
+                                       目标 Mac (127.0.0.1:18080 伴侣网关 ──▶ 哈基米.app)
 ```
 
 ### 核心特性
@@ -40,18 +44,18 @@
 1. 已安装并正在运行 `/Applications/哈基米.app`。
 2. 已安装 `Node.js >= 22.4.0`（支持 `/opt/homebrew/bin/node`、`/usr/local/bin/node` 或 `PATH` 中的 `node`）。
 3. 已开启 macOS **系统设置 → 通用 → 共享 → 远程登录（SSH）**。
-4. 若手机无法直接 SSH 目标 Mac（例如办公网开启终端隔离），需提前在目标 Mac 上保持一条指向中转机（如 Devbox）的反向 SSH 隧道：
+4. **仅模式 B 需要**：若手机无法直接 SSH 目标 Mac（例如内网终端隔离或跨网无直连路由），在目标 Mac 上保持一条指向任意中转机 / Jump Host（如云主机、内网开发机 / Devbox 等）的反向 SSH 隧道：
    ```bash
    # 在目标 Mac 上执行（将中转机 127.0.0.1:2222 映射回本机 SSH 22 端口）
    ssh -fNTR 127.0.0.1:2222:127.0.0.1:22 \
      -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -o ExitOnForwardFailure=yes \
-     <JUMP_USER>@<DEVBOX_IP>
+     <JUMP_USER>@<JUMP_HOST>
    ```
-   > 若中转机默认关闭公钥登录，请先确认中转机 `/etc/ssh/sshd_config` 已开启 `PubkeyAuthentication yes` 并重载 `sshd`，即可彻底免日常 `kinit`。
+   > **免日常 `kinit` 提示**：如果中转机（如部分内网开发机 / Devbox）默认仅允许 Kerberos 认证而关闭了公钥登录，可在中转机的 `/etc/ssh/sshd_config` 中开启 `PubkeyAuthentication yes` 并重载 `sshd`，配置 Ed25519 公钥后即可彻底免去每日 `kinit`。
 
 ### 2. Android 设备侧
 - Android 8.0（API 26）及以上，推荐 Android 13–15。
-- 已接入能够访问目标 Mac（或中转机）的网络环境（公司内网 Wi-Fi / VPN）。
+- 已接入能够访问目标 Mac（模式 A）或中转机（模式 B）的网络环境（局域网 Wi-Fi、Tailscale / ZeroTier 或内网 VPN）。
 
 ---
 
@@ -59,7 +63,7 @@
 
 ### 第一步：编译并安装 APK
 
-本地构建环境需要 **JDK 17** 与 **Android SDK（API 35）**。
+本地构建环境需要 **JDK 17** 与 **Android SDK（API 35）**（或者直接从 GitHub Releases 下载已发布的 APK）。
 
 ```bash
 # 1. 运行网关单元测试（可选，确认环境正常）
@@ -83,7 +87,7 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 1. 在手机上打开「**哈基米远程**」。
 2. 点击「**生成专属密钥**」——App 会在本机生成一对专属 Ed25519 密钥（私钥仅保存在 App 私有存储中），并自动把 `ssh-ed25519 ... hakimi-android` 公钥复制到剪贴板。
    > 也可以点「**导入私钥**」导入已有的 OpenSSH 私钥（支持带 Passphrase）。
-3. 将这行公钥追加到**中转机（如有）**和**目标 Mac** 的 `~/.ssh/authorized_keys`：
+3. 将这行公钥追加到**目标 Mac**（若使用模式 B，同时追加到**中转机 / Jump Host**）的 `~/.ssh/authorized_keys`：
    ```bash
    mkdir -p ~/.ssh && chmod 700 ~/.ssh
    echo 'ssh-ed25519 AAAA... hakimi-android' >> ~/.ssh/authorized_keys
@@ -92,18 +96,18 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 
 ### 第三步：导入连接配置并启动
 
-在 App 中点击「**粘贴 JSON 导入**」（或手工填写表单），按你的网络模式选择其一：
+在 App 中点击「**粘贴 JSON 导入**」（或直接填写表单），按你的网络模式二选一：
 
-#### 模式 A：经中转机 / Devbox 双跳连接（推荐，适用有设备隔离的内网）
+#### 模式 A：单跳直连目标 Mac（默认推荐，局域网 / Tailscale / ZeroTier 等，无需中转机）
 
 ```json
-{"useJumpHost":true,"jumpHost":"<DEVBOX_IP>","jumpPort":22,"jumpUser":"<JUMP_USER>","targetHost":"127.0.0.1","targetPort":2222,"targetUser":"<MAC_USER>","remoteGatewayPort":18080,"autoStartGateway":true}
+{"useJumpHost":false,"targetHost":"<MAC_IP_OR_HOSTNAME>","targetPort":22,"targetUser":"<MAC_USER>","remoteGatewayPort":18080,"autoStartGateway":true}
 ```
 
-#### 模式 B：局域网直连目标 Mac（同 Wi-Fi 且未隔离）
+#### 模式 B：双跳中转 + 反向隧道（仅在无法直接 SSH 目标 Mac 时启用）
 
 ```json
-{"useJumpHost":false,"targetHost":"<MAC_LAN_IP>","targetPort":22,"targetUser":"<MAC_USER>","remoteGatewayPort":18080,"autoStartGateway":true}
+{"useJumpHost":true,"jumpHost":"<JUMP_HOST>","jumpPort":22,"jumpUser":"<JUMP_USER>","targetHost":"127.0.0.1","targetPort":2222,"targetUser":"<MAC_USER>","remoteGatewayPort":18080,"autoStartGateway":true}
 ```
 
 导入后点击「**连接并打开 哈基米**」：
@@ -117,6 +121,7 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 - **右侧「哈」悬浮球**：可按住沿屏幕右边缘上下拖动；轻点可打开快捷菜单：
   - **切换视图**：在「自适应视图 / 平板宽屏 (780px) / 桌面全景 (1180px)」间循环切换（平板或想看多栏桌面视图时非常好用）。
   - **刷新页面**：重新加载当前工作区。
+  - **检查应用更新**：随时检查最新 GitHub Release。
   - **返回配置页（保持后台隧道）**：切回首页查看连接日志，不中断后台 SSH 隧道。
   - **断开 SSH 隧道并退出**：彻底关闭后台前台服务与 SSH 连接。
 - **顶部双圆环**：
@@ -163,9 +168,10 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 
 | 现象 | 排查方式 |
 | --- | --- |
-| 提示 `Auth fail` / 公钥鉴权失败 | 确认已将 App 生成的 `hakimi-android` 公钥写入**中转机**与**目标 Mac** 两端的 `~/.ssh/authorized_keys`，且权限为 `600`（`~/.ssh` 为 `700`）；中转机需开启 `PubkeyAuthentication yes`。 |
-| 第 1 跳连接超时 | 确认手机已连公司内网 / VPN，且 `<DEVBOX_IP>` 和端口正确。 |
-| 第 2 跳 `Connection refused` | 确认目标 Mac 到中转机的反向隧道（`127.0.0.1:2222 -> 127.0.0.1:22`）仍在线，且目标 Mac 已开启「远程登录」。 |
+| 提示 `Auth fail` / 公钥鉴权失败 | 确认已将 App 生成的 `hakimi-android` 公钥写入**目标 Mac**（以及模式 B 中的**中转机**）的 `~/.ssh/authorized_keys`，且权限为 `600`（`~/.ssh` 为 `700`）；中转机若禁用了公钥登录需开启 `PubkeyAuthentication yes`。 |
+| 直连超时 / `Connection reset` | 确认手机与目标 Mac 在同一网络（或已开启 Tailscale / ZeroTier / VPN）且目标 Mac 已开启「远程登录」；若所在网络存在终端隔离，请改用**模式 B（中转机 + 反向隧道）**。 |
+| 模式 B 第 1 跳连接超时 | 确认手机可访问 `<JUMP_HOST>` 及端口（如已连接对应 VPN / 公网可达）。 |
+| 模式 B 第 2 跳 `Connection refused` | 确认目标 Mac 到中转机的反向隧道（`127.0.0.1:2222 -> 127.0.0.1:22`）仍在线，且目标 Mac 已开启「远程登录」。 |
 | 提示「未检测到运行中的 哈基米.app」 | 目标 Mac 上尚未启动 `/Applications/哈基米.app`，打开桌面端后在手机端刷新即可自动挂载。 |
 | 提示网关无响应 | 登录目标 Mac 查看网关日志：`cat /tmp/hakimi-remote-gateway.log`，并确认已安装 `Node.js >= 22.4.0`。 |
 

@@ -47,7 +47,7 @@
                     android:id="@+id/tvStatusSub"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:text="经中转双跳 SSH 直连公司 Mac 哈基米.app"
+                    android:text="SSH 远程直连目标 Mac 哈基米.app"
                     android:textColor="#94A3B8"
                     android:textSize="12sp" />
             </LinearLayout>
@@ -275,7 +275,7 @@
                         android:layout_width="0dp"
                         android:layout_height="wrap_content"
                         android:layout_weight="1"
-                        android:text="2. 连接参数（支持双跳 ProxyJump）"
+                        android:text="2. 连接参数（支持直连或中转）"
                         android:textColor="#F8FAFC"
                         android:textSize="14sp"
                         android:textStyle="bold" />
@@ -295,8 +295,8 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="4dp"
-                    android:checked="true"
-                    android:text="经 CN Devbox 中转（双跳 SSH）"
+                    android:checked="false"
+                    android:text="启用中转机 / 跳板机（无法直连时开启）"
                     android:textColor="#E2E8F0"
                     android:textSize="13sp" />
 
@@ -306,12 +306,13 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="6dp"
-                    android:orientation="vertical">
+                    android:orientation="vertical"
+                    android:visibility="gone">
 
                     <TextView
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
-                        android:text="中转 CN Devbox（地址 / 端口 / 域账号）"
+                        android:text="中转机 / 跳板机（地址 / 端口 / 用户名）"
                         android:textColor="#94A3B8"
                         android:textSize="11.5sp" />
 
@@ -357,7 +358,7 @@
                         android:layout_height="44dp"
                         android:layout_marginTop="6dp"
                         android:background="#0F172A"
-                        android:hint="Devbox 用户名（域账号）"
+                        android:hint="中转机用户名"
                         android:inputType="textNoSuggestions"
                         android:paddingHorizontal="10dp"
                         android:singleLine="true"
@@ -371,7 +372,7 @@
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="12dp"
-                    android:text="目标公司 Mac（地址 / 反向隧道端口 / Mac 用户名 / 网关端口）"
+                    android:text="目标 Mac（地址 / SSH 端口 / Mac 用户名 / 网关端口）"
                     android:textColor="#94A3B8"
                     android:textSize="11.5sp" />
 
@@ -387,11 +388,10 @@
                         android:layout_height="44dp"
                         android:layout_weight="2"
                         android:background="#0F172A"
-                        android:hint="127.0.0.1"
+                        android:hint="Mac IP 或 127.0.0.1（反向隧道）"
                         android:inputType="textUri"
                         android:paddingHorizontal="10dp"
                         android:singleLine="true"
-                        android:text="127.0.0.1"
                         android:textColor="#F8FAFC"
                         android:textColorHint="#64748B"
                         android:textSize="13sp" />
@@ -402,11 +402,11 @@
                         android:layout_height="44dp"
                         android:layout_marginStart="6dp"
                         android:background="#0F172A"
-                        android:hint="2222"
+                        android:hint="22"
                         android:inputType="number"
                         android:paddingHorizontal="10dp"
                         android:singleLine="true"
-                        android:text="2222"
+                        android:text="22"
                         android:textColor="#F8FAFC"
                         android:textColorHint="#64748B"
                         android:textSize="13sp" />
@@ -454,7 +454,7 @@
                     android:layout_height="wrap_content"
                     android:layout_marginTop="8dp"
                     android:checked="true"
-                    android:text="自动同步内置网关并在公司 Mac 后台启动"
+                    android:text="自动同步内置网关并在目标 Mac 后台启动"
                     android:textColor="#CBD5E1"
                     android:textSize="12.5sp" />
 

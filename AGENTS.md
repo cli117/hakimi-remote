@@ -33,7 +33,7 @@
    - `SshTunnelService.kt` 写入 `~/.hakimi-remote/gateway.js` 必须使用同目录临时文件 + `chmod 600` + `mv -f` 原子替换。
    - 重启旧网关仅允许精确匹配 `\.hakimi-remote/gateway\.js`（及历史遗留 `scripts/companion-gateway\.js`），绝不允许模糊 `pkill node` 或触碰 `哈基米.app` / `language_server`。
 6. **仓库脱敏红线**
-   - 禁止在代码、文档、测试或默认配置中写入任何真实内网 IP、员工账号、公司主机名或密钥内容；示例统一使用 `<DEVBOX_IP>`、`<JUMP_USER>`、`<MAC_USER>` 等占位符。
+   - 禁止在代码、文档、测试或默认配置中写入任何真实内网 IP、员工账号、主机名或密钥内容；示例统一使用 `<MAC_IP_OR_HOSTNAME>`、`<JUMP_HOST>`、`<JUMP_USER>`、`<MAC_USER>` 等占位符。
 
 ---
 

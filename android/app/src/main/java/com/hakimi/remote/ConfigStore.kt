@@ -4,12 +4,12 @@ import android.content.Context
 import org.json.JSONObject
 
 data class TunnelConfig(
-    val useJumpHost: Boolean = true,
+    val useJumpHost: Boolean = false,
     val jumpHost: String = "",
     val jumpPort: Int = 22,
     val jumpUser: String = "",
-    val targetHost: String = "127.0.0.1",
-    val targetPort: Int = 2222,
+    val targetHost: String = "",
+    val targetPort: Int = 22,
     val targetUser: String = "",
     val remoteGatewayPort: Int = 18080,
     val autoStartGateway: Boolean = true,
@@ -24,12 +24,12 @@ class ConfigStore(context: Context) {
     private val prefs = context.getSharedPreferences("hakimi_remote_cfg_v1", Context.MODE_PRIVATE)
 
     fun load(): TunnelConfig = TunnelConfig(
-        useJumpHost = prefs.getBoolean("useJumpHost", true),
+        useJumpHost = prefs.getBoolean("useJumpHost", false),
         jumpHost = prefs.getString("jumpHost", "") ?: "",
         jumpPort = prefs.getInt("jumpPort", 22),
         jumpUser = prefs.getString("jumpUser", "") ?: "",
-        targetHost = prefs.getString("targetHost", "127.0.0.1") ?: "127.0.0.1",
-        targetPort = prefs.getInt("targetPort", 2222),
+        targetHost = prefs.getString("targetHost", "") ?: "",
+        targetPort = prefs.getInt("targetPort", 22),
         targetUser = prefs.getString("targetUser", "") ?: "",
         remoteGatewayPort = prefs.getInt("remoteGatewayPort", 18080),
         autoStartGateway = prefs.getBoolean("autoStartGateway", true),
