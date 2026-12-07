@@ -162,7 +162,7 @@ class MainActivity : AppCompatActivity() {
             jumpUser = etJumpUser.text.toString().trim(),
             targetHost = etTargetHost.text.toString().trim().ifEmpty { "127.0.0.1" },
             targetPort = etTargetPort.text.toString().toIntOrNull() ?: 2222,
-            targetUser = etTargetUser.text.toString().trim().ifEmpty { "bytedance" },
+            targetUser = etTargetUser.text.toString().trim(),
             remoteGatewayPort = etGatewayPort.text.toString().toIntOrNull() ?: 18080,
             autoStartGateway = swAutoStartGw.isChecked
         )
@@ -254,7 +254,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun showImportJsonDialog() {
         val et = EditText(this).apply {
-            hint = "{\"jumpHost\":\"10.36.29.45\",\"jumpUser\":\"...\",\"targetPort\":2222}"
+            hint = "{\"jumpHost\":\"10.0.0.10\",\"jumpUser\":\"...\",\"targetPort\":2222}"
             minLines = 4
             maxLines = 8
         }

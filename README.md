@@ -1,22 +1,154 @@
-# Hakimi Remote (`哈基米远程`)
+# 哈基米远程（`hakimi-remote`）
 
-独立于 `antigravity-hakimi` 主仓的移动端远程伴侣项目，用于在手机 / 平板上通过加密双跳 SSH 直连公司 Mac 上运行中的 `哈基米.app`。
+用于在 **Android 手机 / 平板** 上远程控制目标 Mac 上运行中的 **`哈基米.app`** 的独立伴侣客户端与零依赖回环网关。
 
-## 目录结构
+相比远程桌面（VNC / 向日葵等），本方案直接通过加密 SSH 隧道代理 `哈基米.app` 本机前端界面，具备原生触控滚动、输入法原生跟随、文件上传、简体中文汉化、Context Meter 与模型额度面板等体验，且**无需在目标 Mac 上 clone 本仓库或手工维护网关**。
 
-- `gateway/gateway.js`：零外部 npm 依赖的单文件 Node.js 本机回环网关（仅绑定 `127.0.0.1`），运行时**只读**从 `/Applications/哈基米.app/Contents/Resources/app.asar` 提取汉化词典、Context Meter 与额度采集模块，绝不修改任何 `.app` 包。
-- `gateway/gateway.test.js`：网关单元测试（基于 `node:test`）。
-- `android/`：Android 客户端工程（`com.hakimi.remote`），内置 BouncyCastle + JSch 双跳 Ed25519 SSH 隧道与前台保活服务；构建时自动将 `gateway/gateway.js` 及其 SHA-256 打包进 APK `assets/`，连接公司 Mac 时自动同步更新并启动 `~/.hakimi-remote/gateway.js`（公司 Mac 端零配置、无需 clone 本仓）。
+---
 
-## 常用命令
+## 工作原理与架构
+
+```text
++-----------------------+    SSH Hop 1 (可选)    +-----------------------+
+|  Android 手机 / 平板   | =====================> |   中转机 / Devbox     |
+|  哈基米远程 App        |    Ed25519 公钥加密    |  127.0.0.1:2222 (反向) |
+|  WebView              |                        +-----------+-----------+
+|  http://127.0.0.1:随机 |                                    | SSH Hop 2
++-----------+-----------+                                    v
+            |                              +------------------------------------+
+            |  SSH -L 本地端口转发          |          目标 Mac (macOS)           |
+            +----------------------------> |  ~/.hakimi-remote/gateway.js       |
+                                           |  仅监听 127.0.0.1:18080 (自动部署)  |
+                                           |    ├─ 只读加载 哈基米.app/app.asar  |
+                                           |    └─ 代理活体 language_server Hub  |
+                                           +------------------------------------+
+```
+
+### 核心特性
+
+- **与 `antigravity-hakimi` 主仓零耦合**：网关运行时仅以**只读**方式从 `/Applications/哈基米.app/Contents/Resources/app.asar` 提取汉化词典、Context Meter、Markdown 单波浪线修复与额度采集模块，绝不改动任何 `.app` 包。
+- **目标 Mac 零配置自动部署**：APK 编译时已内置 `gateway/gateway.js` 与其 SHA-256 哈希；手机连上目标 Mac 后若检测到网关未启动或版本过期，自动经 SSH 原子同步到 `~/.hakimi-remote/gateway.js` 并后台拉起。
+- **安全边界清晰**：网关仅绑定 `127.0.0.1`（不向局域网/公网暴露端口），强制校验 loopback `Host` 头，通信全程走 Ed25519 加密 SSH 隧道，不修改提示词、不拦截模型外发请求。
+- **移动端深度适配**：支持 Android 15 全面屏/状态栏/输入法避让、右侧可拖动「**哈**」悬浮球切换 **自适应 / 平板宽屏 (780px) / 桌面全景 (1180px)** 视图、前台服务保活、顶栏圆环防遮挡标题与向下展开的快捷键弹窗。
+
+---
+
+## 前置准备
+
+### 1. 目标 Mac 侧
+1. 已安装并正在运行 `/Applications/哈基米.app`。
+2. 已安装 `Node.js >= 22.4.0`（支持 `/opt/homebrew/bin/node`、`/usr/local/bin/node` 或 `PATH` 中的 `node`）。
+3. 已开启 macOS **系统设置 → 通用 → 共享 → 远程登录（SSH）**。
+4. 若手机无法直接 SSH 目标 Mac（例如办公网开启终端隔离），需提前在目标 Mac 上保持一条指向中转机（如 Devbox）的反向 SSH 隧道：
+   ```bash
+   # 在目标 Mac 上执行（将中转机 127.0.0.1:2222 映射回本机 SSH 22 端口）
+   ssh -fNTR 127.0.0.1:2222:127.0.0.1:22 \
+     -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -o ExitOnForwardFailure=yes \
+     <JUMP_USER>@<DEVBOX_IP>
+   ```
+   > 若中转机默认关闭公钥登录，请先确认中转机 `/etc/ssh/sshd_config` 已开启 `PubkeyAuthentication yes` 并重载 `sshd`，即可彻底免日常 `kinit`。
+
+### 2. Android 设备侧
+- Android 8.0（API 26）及以上，推荐 Android 13–15。
+- 已接入能够访问目标 Mac（或中转机）的网络环境（公司内网 Wi-Fi / VPN）。
+
+---
+
+## 快速开始
+
+### 第一步：编译并安装 APK
+
+本地构建环境需要 **JDK 17** 与 **Android SDK（API 35）**。
 
 ```bash
-# 运行网关单元测试
+# 1. 运行网关单元测试（可选，确认环境正常）
 npm test
 
-# 手动在 Mac 上调试启动网关（通常由 Android App 自动同步并拉起）
-npm run gateway
+# 2. 配置 Android SDK 路径（首次构建需要）
+echo "sdk.dir=$HOME/Library/Android/sdk" > android/local.properties
 
-# 编译 Android Debug APK 并运行单元测试
-cd android && ./gradlew testDebugUnitTest assembleDebug
+# 3. 编译 Debug APK（自动内嵌 gateway/gateway.js 及 SHA-256）
+cd android
+JAVA_HOME=/path/to/jdk17 ./gradlew testDebugUnitTest assembleDebug --no-daemon
+
+# 4. 通过 USB adb 安装到手机（或手动拷贝 APK 到手机安装）
+adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
+
+编译产物位于：`android/app/build/outputs/apk/debug/app-debug.apk`。
+
+### 第二步：在手机上生成专属 Ed25519 公钥并授权
+
+1. 在手机上打开「**哈基米远程**」。
+2. 点击「**生成专属密钥**」——App 会在本机生成一对专属 Ed25519 密钥（私钥仅保存在 App 私有存储中），并自动把 `ssh-ed25519 ... hakimi-android` 公钥复制到剪贴板。
+   > 也可以点「**导入私钥**」导入已有的 OpenSSH 私钥（支持带 Passphrase）。
+3. 将这行公钥追加到**中转机（如有）**和**目标 Mac** 的 `~/.ssh/authorized_keys`：
+   ```bash
+   mkdir -p ~/.ssh && chmod 700 ~/.ssh
+   echo 'ssh-ed25519 AAAA... hakimi-android' >> ~/.ssh/authorized_keys
+   chmod 600 ~/.ssh/authorized_keys
+   ```
+
+### 第三步：导入连接配置并启动
+
+在 App 中点击「**粘贴 JSON 导入**」（或手工填写表单），按你的网络模式选择其一：
+
+#### 模式 A：经中转机 / Devbox 双跳连接（推荐，适用有设备隔离的内网）
+
+```json
+{"useJumpHost":true,"jumpHost":"<DEVBOX_IP>","jumpPort":22,"jumpUser":"<JUMP_USER>","targetHost":"127.0.0.1","targetPort":2222,"targetUser":"<MAC_USER>","remoteGatewayPort":18080,"autoStartGateway":true}
+```
+
+#### 模式 B：局域网直连目标 Mac（同 Wi-Fi 且未隔离）
+
+```json
+{"useJumpHost":false,"targetHost":"<MAC_LAN_IP>","targetPort":22,"targetUser":"<MAC_USER>","remoteGatewayPort":18080,"autoStartGateway":true}
+```
+
+导入后点击「**连接并打开 哈基米**」：
+- 首次连接时，App 会自动把内置网关上传到目标 Mac 的 `~/.hakimi-remote/gateway.js` 并后台启动，随后自动进入完整中文 `哈基米.app` 工作区。
+- 后续如果升级了新版 APK，重连时会自动比对 `gatewayHash` 并完成目标 Mac 网关的无缝热升级。
+
+---
+
+## 日常使用技巧
+
+- **右侧「哈」悬浮球**：可按住沿屏幕右边缘上下拖动；轻点可打开快捷菜单：
+  - **切换视图**：在「自适应视图 / 平板宽屏 (780px) / 桌面全景 (1180px)」间循环切换（平板或想看多栏桌面视图时非常好用）。
+  - **刷新页面**：重新加载当前工作区。
+  - **返回配置页（保持后台隧道）**：切回首页查看连接日志，不中断后台 SSH 隧道。
+  - **断开 SSH 隧道并退出**：彻底关闭后台前台服务与 SSH 连接。
+- **顶部双圆环**：
+  - 紫色同心圆环：模型额度卡片（点击可在顶栏下方展开查看 5h / 周额度、切换 Effort 档位与快捷键）。
+  - 上下文占比环：点击打开 Context Meter 面板查看当前会话上下文用量与 Token 历史。
+- **上传图片 / 文件**：聊天输入框点 `+` 可直接调用 Android 系统文件选择器上传图片或文件到目标 Mac 会话中。
+- **后台保活**：连接建立后会显示一条常驻通知「哈基米远程 SSH 隧道」；如需长时间切后台不掉线，建议在手机系统设置中将本 App 的电池策略设为「无限制」。
+
+---
+
+## 常见问题排查
+
+| 现象 | 排查方式 |
+| --- | --- |
+| 提示 `Auth fail` / 公钥鉴权失败 | 确认已将 App 生成的 `hakimi-android` 公钥写入**中转机**与**目标 Mac** 两端的 `~/.ssh/authorized_keys`，且权限为 `600`（`~/.ssh` 为 `700`）；中转机需开启 `PubkeyAuthentication yes`。 |
+| 第 1 跳连接超时 | 确认手机已连公司内网 / VPN，且 `<DEVBOX_IP>` 和端口正确。 |
+| 第 2 跳 `Connection refused` | 确认目标 Mac 到中转机的反向隧道（`127.0.0.1:2222 -> 127.0.0.1:22`）仍在线，且目标 Mac 已开启「远程登录」。 |
+| 提示「未检测到运行中的 哈基米.app」 | 目标 Mac 上尚未启动 `/Applications/哈基米.app`，打开桌面端后在手机端刷新即可自动挂载。 |
+| 提示网关无响应 | 登录目标 Mac 查看网关日志：`cat /tmp/hakimi-remote-gateway.log`，并确认已安装 `Node.js >= 22.4.0`。 |
+
+---
+
+## 开发与测试
+
+```bash
+# 运行独立伴侣网关测试
+npm test
+
+# 手工在目标 Mac 上前台调试网关
+node gateway/gateway.js --port 18080
+
+# 运行 Android 单元测试并构建 Debug APK
+cd android && JAVA_HOME=/path/to/jdk17 ./gradlew testDebugUnitTest assembleDebug --no-daemon
+```
+
+贡献代码或使用 AI Agent 协助迭代前，请先阅读 [AGENTS.md](./AGENTS.md)。
