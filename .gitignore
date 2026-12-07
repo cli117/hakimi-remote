@@ -1,0 +1,14 @@
+node_modules/
+.DS_Store
+*.log
+
+# Android / Gradle build outputs
+android/.gradle/
+android/.kotlin/
+android/.idea/
+android/local.properties
+android/build/
+android/app/build/
+android/captures/
+android/*.iml
+android/app/*.iml

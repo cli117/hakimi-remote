@@ -1,0 +1,324 @@
+package com.hakimi.remote
+
+import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
+import android.os.Bundle
+import android.view.View
+import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.TextView
+import android.widget.Toast
+import androidx.appcompat.app.AlertDialog
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import com.google.android.material.button.MaterialButton
+import com.google.android.material.materialswitch.MaterialSwitch
+
+class MainActivity : AppCompatActivity() {
+
+    private lateinit var store: ConfigStore
+    private lateinit var tvConnectionState: TextView
+    private lateinit var tvLog: TextView
+    private lateinit var tvKeyStatus: TextView
+    private lateinit var btnConnect: MaterialButton
+    private lateinit var btnDisconnect: MaterialButton
+    private lateinit var swUseJump: MaterialSwitch
+    private lateinit var swAutoStartGw: MaterialSwitch
+    private lateinit var layoutJumpSection: LinearLayout
+    private lateinit var etJumpHost: EditText
+    private lateinit var etJumpPort: EditText
+    private lateinit var etJumpUser: EditText
+    private lateinit var etTargetHost: EditText
+    private lateinit var etTargetPort: EditText
+    private lateinit var etTargetUser: EditText
+    private lateinit var etGatewayPort: EditText
+
+    private var autoOpenOnConnect = false
+
+    private val tunnelListener: (TunnelSnapshot) -> Unit = { snap ->
+        runOnUiThread { renderSnapshot(snap) }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContentView(R.layout.activity_main)
+        WindowInsetsControllerCompat(window, window.decorView).isAppearanceLightStatusBars = false
+        val rootScroll = findViewById<View>(R.id.rootScroll)
+        ViewCompat.setOnApplyWindowInsetsListener(rootScroll) { v, insets ->
+            val bars = insets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or
+                    WindowInsetsCompat.Type.displayCutout() or
+                    WindowInsetsCompat.Type.ime()
+            )
+            v.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+            WindowInsetsCompat.CONSUMED
+        }
+        store = ConfigStore(this)
+
+        tvConnectionState = findViewById(R.id.tvConnectionState)
+        tvLog = findViewById(R.id.tvLog)
+        tvKeyStatus = findViewById(R.id.tvKeyStatus)
+        btnConnect = findViewById(R.id.btnConnect)
+        btnDisconnect = findViewById(R.id.btnDisconnect)
+        swUseJump = findViewById(R.id.swUseJump)
+        swAutoStartGw = findViewById(R.id.swAutoStartGw)
+        layoutJumpSection = findViewById(R.id.layoutJumpSection)
+        etJumpHost = findViewById(R.id.etJumpHost)
+        etJumpPort = findViewById(R.id.etJumpPort)
+        etJumpUser = findViewById(R.id.etJumpUser)
+        etTargetHost = findViewById(R.id.etTargetHost)
+        etTargetPort = findViewById(R.id.etTargetPort)
+        etTargetUser = findViewById(R.id.etTargetUser)
+        etGatewayPort = findViewById(R.id.etGatewayPort)
+
+        swUseJump.setOnCheckedChangeListener { _, checked ->
+            layoutJumpSection.visibility = if (checked) View.VISIBLE else View.GONE
+        }
+
+        findViewById<MaterialButton>(R.id.btnGenKey).setOnClickListener { generateNewKey() }
+        findViewById<MaterialButton>(R.id.btnCopyPubKey).setOnClickListener { copyPublicKey() }
+        findViewById<MaterialButton>(R.id.btnImportKey).setOnClickListener { showImportKeyDialog() }
+        findViewById<MaterialButton>(R.id.btnImportJson).setOnClickListener { showImportJsonDialog() }
+        findViewById<MaterialButton>(R.id.btnSaveConfig).setOnClickListener {
+            saveFormToStore()
+            Toast.makeText(this, "配置已保存", Toast.LENGTH_SHORT).show()
+        }
+
+        btnConnect.setOnClickListener {
+            val curSnap = SshTunnelService.snapshot
+            if (curSnap.phase == TunnelPhase.CONNECTED && curSnap.localPort > 0) {
+                openWorkspace(curSnap.localPort)
+                return@setOnClickListener
+            }
+            saveFormToStore()
+            requestNotificationPermissionIfNeeded()
+            autoOpenOnConnect = true
+            SshTunnelService.startTunnel(this)
+        }
+
+        btnDisconnect.setOnClickListener {
+            autoOpenOnConnect = false
+            SshTunnelService.stopTunnel(this)
+        }
+
+        populateForm(store.load())
+    }
+
+    override fun onStart() {
+        super.onStart()
+        SshTunnelService.addListener(tunnelListener)
+    }
+
+    override fun onStop() {
+        SshTunnelService.removeListener(tunnelListener)
+        super.onStop()
+    }
+
+    private fun requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1001)
+            }
+        }
+    }
+
+    private fun populateForm(cfg: TunnelConfig) {
+        swUseJump.isChecked = cfg.useJumpHost
+        layoutJumpSection.visibility = if (cfg.useJumpHost) View.VISIBLE else View.GONE
+        etJumpHost.setText(cfg.jumpHost)
+        etJumpPort.setText(cfg.jumpPort.toString())
+        etJumpUser.setText(cfg.jumpUser)
+        etTargetHost.setText(cfg.targetHost)
+        etTargetPort.setText(cfg.targetPort.toString())
+        etTargetUser.setText(cfg.targetUser)
+        etGatewayPort.setText(cfg.remoteGatewayPort.toString())
+        swAutoStartGw.isChecked = cfg.autoStartGateway
+        refreshKeyStatus(cfg)
+    }
+
+    private fun refreshKeyStatus(cfg: TunnelConfig) {
+        if (cfg.privateKeyPem.isBlank()) {
+            tvKeyStatus.text = "尚未配置密钥：请点「生成专属密钥」或「导入私钥」"
+        } else {
+            val preview = cfg.publicKeyOpenSsh.take(56).ifBlank { "已保存私钥（长度 ${cfg.privateKeyPem.length}）" }
+            tvKeyStatus.text = "已就绪：$preview…"
+        }
+    }
+
+    private fun saveFormToStore(): TunnelConfig {
+        val prev = store.load()
+        val updated = prev.copy(
+            useJumpHost = swUseJump.isChecked,
+            jumpHost = etJumpHost.text.toString().trim(),
+            jumpPort = etJumpPort.text.toString().toIntOrNull() ?: 22,
+            jumpUser = etJumpUser.text.toString().trim(),
+            targetHost = etTargetHost.text.toString().trim().ifEmpty { "127.0.0.1" },
+            targetPort = etTargetPort.text.toString().toIntOrNull() ?: 2222,
+            targetUser = etTargetUser.text.toString().trim().ifEmpty { "bytedance" },
+            remoteGatewayPort = etGatewayPort.text.toString().toIntOrNull() ?: 18080,
+            autoStartGateway = swAutoStartGw.isChecked
+        )
+        store.save(updated)
+        return updated
+    }
+
+    private fun generateNewKey() {
+        val prev = store.load()
+        val doGen = {
+            try {
+                val kp = KeyGenUtil.generateEd25519("hakimi-android")
+                val updated = saveFormToStore().copy(
+                    privateKeyPem = kp.privateKeyPem,
+                    publicKeyOpenSsh = kp.publicKeyOpenSsh,
+                    passphrase = ""
+                )
+                store.save(updated)
+                refreshKeyStatus(updated)
+                copyToClipboard("Hakimi Public Key", kp.publicKeyOpenSsh)
+                Toast.makeText(this, "已生成 Ed25519 密钥并自动复制公钥！", Toast.LENGTH_LONG).show()
+            } catch (e: Throwable) {
+                Toast.makeText(this, "生成密钥失败：${e.message}", Toast.LENGTH_LONG).show()
+            }
+        }
+        if (prev.privateKeyPem.isNotBlank()) {
+            AlertDialog.Builder(this)
+                .setTitle("覆盖已有密钥？")
+                .setMessage("当前已保存密钥，重新生成后需要把新公钥重新写入 CN Devbox 与公司 Mac。")
+                .setPositiveButton("重新生成") { _, _ -> doGen() }
+                .setNegativeButton("取消", null)
+                .show()
+        } else {
+            doGen()
+        }
+    }
+
+    private fun copyPublicKey() {
+        val pub = store.load().publicKeyOpenSsh
+        if (pub.isBlank()) {
+            Toast.makeText(this, "请先生成或导入密钥", Toast.LENGTH_SHORT).show()
+            return
+        }
+        copyToClipboard("Hakimi Public Key", pub)
+        Toast.makeText(this, "公钥已复制到剪贴板", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun showImportKeyDialog() {
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(48, 24, 48, 8)
+        }
+        val etPriv = EditText(this).apply {
+            hint = "粘贴 OpenSSH 私钥（-----BEGIN OPENSSH PRIVATE KEY-----）"
+            minLines = 5
+            maxLines = 8
+        }
+        val etPass = EditText(this).apply {
+            hint = "私钥密码 Passphrase（无密码留空）"
+            isSingleLine = true
+        }
+        container.addView(etPriv)
+        container.addView(etPass)
+
+        AlertDialog.Builder(this)
+            .setTitle("导入 SSH 私钥")
+            .setView(container)
+            .setPositiveButton("导入") { _, _ ->
+                val raw = etPriv.text.toString().trim()
+                val pass = etPass.text.toString()
+                if (raw.isBlank()) return@setPositiveButton
+                try {
+                    val (pub, _) = KeyGenUtil.inspectPrivateKey(raw, pass)
+                    val updated = saveFormToStore().copy(
+                        privateKeyPem = raw,
+                        publicKeyOpenSsh = pub,
+                        passphrase = pass
+                    )
+                    store.save(updated)
+                    refreshKeyStatus(updated)
+                    Toast.makeText(this, "私钥导入并校验通过", Toast.LENGTH_SHORT).show()
+                } catch (e: Throwable) {
+                    Toast.makeText(this, "私钥无效：${e.message}", Toast.LENGTH_LONG).show()
+                }
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    private fun showImportJsonDialog() {
+        val et = EditText(this).apply {
+            hint = "{\"jumpHost\":\"10.36.29.45\",\"jumpUser\":\"...\",\"targetPort\":2222}"
+            minLines = 4
+            maxLines = 8
+        }
+        val wrap = LinearLayout(this).apply {
+            setPadding(48, 24, 48, 8)
+            addView(et)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("粘贴 JSON 一键导入配置")
+            .setView(wrap)
+            .setPositiveButton("导入") { _, _ ->
+                try {
+                    val cfg = store.importJson(et.text.toString())
+                    populateForm(cfg)
+                    Toast.makeText(this, "配置导入成功", Toast.LENGTH_SHORT).show()
+                } catch (e: Throwable) {
+                    Toast.makeText(this, "JSON 格式无效：${e.message}", Toast.LENGTH_LONG).show()
+                }
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    private fun renderSnapshot(snap: TunnelSnapshot) {
+        tvConnectionState.text = when (snap.phase) {
+            TunnelPhase.DISCONNECTED -> "状态：未连接"
+            TunnelPhase.CONNECTING -> "状态：连接中 — ${snap.message}"
+            TunnelPhase.CONNECTED -> "状态：● ${snap.message}"
+            TunnelPhase.ERROR -> "状态：✕ ${snap.message}"
+        }
+        tvLog.text = if (snap.logs.isEmpty()) "等待连接…" else snap.logs.takeLast(8).joinToString("\n")
+
+        when (snap.phase) {
+            TunnelPhase.CONNECTED -> {
+                btnConnect.isEnabled = true
+                btnConnect.text = "进入 哈基米 工作区"
+                btnDisconnect.visibility = View.VISIBLE
+                if (autoOpenOnConnect && snap.localPort > 0) {
+                    autoOpenOnConnect = false
+                    openWorkspace(snap.localPort)
+                }
+            }
+            TunnelPhase.CONNECTING -> {
+                btnConnect.isEnabled = false
+                btnConnect.text = "正在建立隧道…"
+                btnDisconnect.visibility = View.VISIBLE
+            }
+            else -> {
+                btnConnect.isEnabled = true
+                btnConnect.text = "连接并打开 哈基米"
+                btnDisconnect.visibility = View.GONE
+            }
+        }
+    }
+
+    private fun openWorkspace(localPort: Int) {
+        val intent = Intent(this, WebWorkspaceActivity::class.java).apply {
+            putExtra(WebWorkspaceActivity.EXTRA_PORT, localPort)
+        }
+        startActivity(intent)
+    }
+
+    private fun copyToClipboard(label: String, text: String) {
+        val cm = getSystemService(ClipboardManager::class.java)
+        cm?.setPrimaryClip(ClipData.newPlainText(label, text))
+    }
+}

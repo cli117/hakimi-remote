@@ -1,0 +1,478 @@
+package com.hakimi.remote
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.os.Build
+import android.os.IBinder
+import androidx.core.app.NotificationCompat
+import com.jcraft.jsch.ChannelExec
+import com.jcraft.jsch.JSch
+import com.jcraft.jsch.Session
+import org.json.JSONObject
+import java.io.BufferedReader
+import java.io.InputStreamReader
+import java.net.HttpURLConnection
+import java.net.URL
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.Properties
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
+
+enum class TunnelPhase {
+    DISCONNECTED,
+    CONNECTING,
+    CONNECTED,
+    ERROR
+}
+
+data class TunnelSnapshot(
+    val phase: TunnelPhase = TunnelPhase.DISCONNECTED,
+    val message: String = "未连接",
+    val localPort: Int = 0,
+    val remoteHostLabel: String = "",
+    val lsVersion: String = "",
+    val logs: List<String> = emptyList()
+)
+
+class SshTunnelService : Service() {
+
+    companion object {
+        const val ACTION_START = "com.hakimi.remote.ACTION_START"
+        const val ACTION_STOP = "com.hakimi.remote.ACTION_STOP"
+        private const val CHANNEL_ID = "hakimi_ssh_tunnel_channel"
+        private const val NOTIF_ID = 18081
+
+        @Volatile
+        var snapshot: TunnelSnapshot = TunnelSnapshot()
+            private set
+
+        private val listeners = CopyOnWriteArrayList<(TunnelSnapshot) -> Unit>()
+        private val logRing = ArrayDeque<String>(60)
+
+        fun addListener(listener: (TunnelSnapshot) -> Unit) {
+            listeners.add(listener)
+            listener(snapshot)
+        }
+
+        fun removeListener(listener: (TunnelSnapshot) -> Unit) {
+            listeners.remove(listener)
+        }
+
+        fun startTunnel(context: Context) {
+            val intent = Intent(context, SshTunnelService::class.java).setAction(ACTION_START)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                context.startForegroundService(intent)
+            } else {
+                context.startService(intent)
+            }
+        }
+
+        fun stopTunnel(context: Context) {
+            val intent = Intent(context, SshTunnelService::class.java).setAction(ACTION_STOP)
+            context.startService(intent)
+        }
+
+        @Synchronized
+        private fun publish(
+            phase: TunnelPhase? = null,
+            message: String? = null,
+            localPort: Int? = null,
+            remoteHostLabel: String? = null,
+            lsVersion: String? = null,
+            logLine: String? = null
+        ) {
+            if (!logLine.isNullOrBlank()) {
+                val ts = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
+                if (logRing.size >= 50) logRing.removeFirst()
+                logRing.addLast("[$ts] $logLine")
+            }
+            snapshot = snapshot.copy(
+                phase = phase ?: snapshot.phase,
+                message = message ?: snapshot.message,
+                localPort = localPort ?: snapshot.localPort,
+                remoteHostLabel = remoteHostLabel ?: snapshot.remoteHostLabel,
+                lsVersion = lsVersion ?: snapshot.lsVersion,
+                logs = logRing.toList()
+            )
+            val snap = snapshot
+            for (cb in listeners) {
+                try {
+                    cb(snap)
+                } catch (_: Throwable) {
+                }
+            }
+        }
+    }
+
+    private val executor = Executors.newSingleThreadExecutor()
+    private val watchdogExec = Executors.newSingleThreadScheduledExecutor()
+
+    @Volatile
+    private var jumpSession: Session? = null
+
+    @Volatile
+    private var targetSession: Session? = null
+
+    @Volatile
+    private var watchdogFuture: ScheduledFuture<*>? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        createNotificationChannel()
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_STOP -> {
+                executor.execute {
+                    disconnectInternal("已手动断开连接")
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf()
+                }
+            }
+            ACTION_START -> {
+                promoteForeground("正在建立加密 SSH 隧道…")
+                executor.execute { connectFlow() }
+            }
+        }
+        return START_NOT_STICKY
+    }
+
+    override fun onDestroy() {
+        disconnectInternal("服务已停止")
+        executor.shutdownNow()
+        watchdogExec.shutdownNow()
+        super.onDestroy()
+    }
+
+    private fun promoteForeground(text: String) {
+        val notif = buildNotification(text)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+        } else {
+            startForeground(NOTIF_ID, notif)
+        }
+    }
+
+    private fun updateNotification(text: String) {
+        try {
+            val nm = getSystemService(NotificationManager::class.java)
+            nm?.notify(NOTIF_ID, buildNotification(text))
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun buildNotification(contentText: String): Notification {
+        val openIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val openPending = PendingIntent.getActivity(
+            this, 0, openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val stopIntent = Intent(this, SshTunnelService::class.java).setAction(ACTION_STOP)
+        val stopPending = PendingIntent.getService(
+            this, 1, stopIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setContentTitle("哈基米远程 SSH 隧道")
+            .setContentText(contentText)
+            .setSmallIcon(R.drawable.ic_hakimi_launcher)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setContentIntent(openPending)
+            .addAction(0, "断开连接", stopPending)
+            .build()
+    }
+
+    private fun createNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val nm = getSystemService(NotificationManager::class.java)
+            val ch = NotificationChannel(
+                CHANNEL_ID,
+                "哈基米 SSH 隧道保活",
+                NotificationManager.IMPORTANCE_LOW
+            )
+            ch.description = "保持远程连接公司 Mac 哈基米.app 的加密 SSH 隧道不断线"
+            nm?.createNotificationChannel(ch)
+        }
+    }
+
+    private fun disconnectInternal(reason: String, isError: Boolean = false) {
+        watchdogFuture?.cancel(true)
+        watchdogFuture = null
+        try { targetSession?.disconnect() } catch (_: Throwable) {}
+        try { jumpSession?.disconnect() } catch (_: Throwable) {}
+        targetSession = null
+        jumpSession = null
+        publish(
+            phase = if (isError) TunnelPhase.ERROR else TunnelPhase.DISCONNECTED,
+            message = reason,
+            localPort = 0,
+            logLine = reason
+        )
+    }
+
+    private fun connectFlow() {
+        disconnectInternal("正在重置旧连接…")
+        val cfg = ConfigStore(this).load()
+        if (cfg.privateKeyPem.isBlank()) {
+            disconnectInternal("请先生成或导入 Ed25519 SSH 私钥", isError = true)
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+            return
+        }
+        if (cfg.useJumpHost && (cfg.jumpHost.isBlank() || cfg.jumpUser.isBlank())) {
+            disconnectInternal("请填写中转 CN Devbox 地址与用户名", isError = true)
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+            return
+        }
+        if (cfg.targetHost.isBlank() || cfg.targetUser.isBlank()) {
+            disconnectInternal("请填写目标公司 Mac 地址与用户名", isError = true)
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+            return
+        }
+
+        publish(phase = TunnelPhase.CONNECTING, message = "初始化加密引擎…", logLine = "启动 SSH 连接流程")
+        try {
+            KeyGenUtil.ensureBouncyCastleAndJsch()
+            val jsch = JSch()
+            val privBytes = cfg.privateKeyPem.toByteArray(Charsets.UTF_8)
+            val passBytes = if (cfg.passphrase.isNotEmpty()) cfg.passphrase.toByteArray(Charsets.UTF_8) else null
+            jsch.addIdentity("hakimi-key", privBytes, null, passBytes)
+
+            val sshProps = Properties().apply {
+                put("StrictHostKeyChecking", "no")
+                put("PreferredAuthentications", "publickey")
+                put("Compression", "none")
+            }
+
+            val connectTargetHost: String
+            val connectTargetPort: Int
+
+            if (cfg.useJumpHost) {
+                publish(
+                    phase = TunnelPhase.CONNECTING,
+                    message = "第 1 跳：连接 CN Devbox (${cfg.jumpHost}:${cfg.jumpPort})…",
+                    logLine = "Hop 1 -> ${cfg.jumpUser}@${cfg.jumpHost}:${cfg.jumpPort}"
+                )
+                val js = jsch.getSession(cfg.jumpUser, cfg.jumpHost, cfg.jumpPort).apply {
+                    setConfig(sshProps)
+                    serverAliveInterval = 20_000
+                    serverAliveCountMax = 3
+                }
+                js.connect(12_000)
+                jumpSession = js
+                val hopPort = js.setPortForwardingL("127.0.0.1", 0, cfg.targetHost, cfg.targetPort)
+                publish(logLine = "Hop 1 已连通，中转本地端口 127.0.0.1:$hopPort -> ${cfg.targetHost}:${cfg.targetPort}")
+                connectTargetHost = "127.0.0.1"
+                connectTargetPort = hopPort
+            } else {
+                connectTargetHost = cfg.targetHost
+                connectTargetPort = cfg.targetPort
+            }
+
+            publish(
+                phase = TunnelPhase.CONNECTING,
+                message = "第 2 跳：连接公司 Mac (${cfg.targetUser})…",
+                logLine = "Hop 2 -> ${cfg.targetUser}@$connectTargetHost:$connectTargetPort"
+            )
+            val ts = jsch.getSession(cfg.targetUser, connectTargetHost, connectTargetPort).apply {
+                setConfig(sshProps)
+                serverAliveInterval = 20_000
+                serverAliveCountMax = 3
+            }
+            ts.connect(12_000)
+            targetSession = ts
+
+            val localPort = ts.setPortForwardingL("127.0.0.1", 0, "127.0.0.1", cfg.remoteGatewayPort)
+            publish(logLine = "端口映射就绪：127.0.0.1:$localPort -> 公司 Mac 127.0.0.1:${cfg.remoteGatewayPort}")
+
+            var health = probeGatewayHealth(localPort)
+            val bundled = loadBundledGateway()
+            val expectedHash = bundled?.second.orEmpty()
+            val remoteHash = health?.optString("gatewayHash", "").orEmpty()
+            val needsSync = (health == null) || (expectedHash.isNotEmpty() && remoteHash != expectedHash)
+
+            if (needsSync && cfg.autoStartGateway) {
+                if (bundled == null) {
+                    throw IllegalStateException("APK 内置伴侣网关缺失，请重新编译安装包")
+                }
+                val actionLabel = if (health == null) {
+                    "公司 Mac 网关未运行，正在自动同步并启动内置网关…"
+                } else {
+                    "检测到网关更新，正在自动同步并重启公司 Mac 伴侣网关…"
+                }
+                publish(
+                    phase = TunnelPhase.CONNECTING,
+                    message = actionLabel,
+                    logLine = "$actionLabel (hash=${expectedHash.take(12)}, port=${cfg.remoteGatewayPort})"
+                )
+                syncAndRestartRemoteGateway(ts, cfg.remoteGatewayPort, bundled.first)
+                health = null
+                for (attempt in 1..14) {
+                    Thread.sleep(500)
+                    val probe = probeGatewayHealth(localPort)
+                    if (probe != null) {
+                        val h = probe.optString("gatewayHash", "")
+                        health = probe
+                        if (expectedHash.isEmpty() || h == expectedHash) break
+                    }
+                }
+            }
+
+            if (health == null) {
+                throw IllegalStateException("SSH 隧道已通，但公司 Mac 127.0.0.1:${cfg.remoteGatewayPort} 伴侣网关无响应，请查看公司 Mac /tmp/hakimi-remote-gateway.log")
+            }
+
+            if (!health.optBoolean("asarReady", true)) {
+                publish(logLine = "提示：公司 Mac 尚未找到 /Applications/哈基米.app/Contents/Resources/app.asar")
+            }
+
+            val hostLabel = health.optString("hostname", "公司 Mac")
+            val lsVer = health.optString("lsVersion", "")
+            val hubAlive = health.optBoolean("hubAlive", false)
+            val statusMsg = if (hubAlive) {
+                "已连接 $hostLabel (哈基米 v$lsVer)"
+            } else {
+                "已连上网关 $hostLabel（等待公司 Mac 启动 哈基米.app）"
+            }
+
+            updateNotification(statusMsg)
+            publish(
+                phase = TunnelPhase.CONNECTED,
+                message = statusMsg,
+                localPort = localPort,
+                remoteHostLabel = hostLabel,
+                lsVersion = lsVer,
+                logLine = "网关探活成功：$statusMsg (http://127.0.0.1:$localPort/)"
+            )
+            startWatchdog()
+        } catch (e: Throwable) {
+            val errMsg = "连接失败：${e.message ?: e.javaClass.simpleName}"
+            disconnectInternal(errMsg, isError = true)
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+        }
+    }
+
+    private fun startWatchdog() {
+        watchdogFuture?.cancel(true)
+        watchdogFuture = watchdogExec.scheduleWithFixedDelay({
+            val ts = targetSession
+            val js = jumpSession
+            val alive = (ts != null && ts.isConnected) && (js == null || js.isConnected)
+            if (!alive && snapshot.phase == TunnelPhase.CONNECTED) {
+                disconnectInternal("SSH 隧道已断开，请点击重新连接", isError = true)
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
+            }
+        }, 5, 5, TimeUnit.SECONDS)
+    }
+
+    private fun probeGatewayHealth(localPort: Int): JSONObject? {
+        return try {
+            val conn = (URL("http://127.0.0.1:$localPort/__hakimi__/health").openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 2500
+                readTimeout = 2500
+                useCaches = false
+            }
+            try {
+                if (conn.responseCode != 200) return null
+                val body = BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { it.readText() }
+                val json = JSONObject(body)
+                if (json.optBoolean("ok", false)) json else null
+            } finally {
+                conn.disconnect()
+            }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun loadBundledGateway(): Pair<ByteArray, String>? {
+        return try {
+            val bytes = assets.open("gateway.js").use { it.readBytes() }
+            val hash = assets.open("gateway.sha256").bufferedReader(Charsets.UTF_8).use { it.readText().trim() }
+            if (bytes.isEmpty()) null else Pair(bytes, hash)
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun syncAndRestartRemoteGateway(session: Session, port: Int, gatewayBytes: ByteArray) {
+        // 1. Atomic upload of bundled single-file gateway.js to ~/.hakimi-remote/gateway.js
+        val uploadCmd = """
+            mkdir -p "${'$'}HOME/.hakimi-remote" && chmod 700 "${'$'}HOME/.hakimi-remote" && \
+            TMP="${'$'}HOME/.hakimi-remote/gateway.js.tmp.${'$'}${'$'}" && \
+            cat > "${'$'}TMP" && chmod 600 "${'$'}TMP" && \
+            mv -f "${'$'}TMP" "${'$'}HOME/.hakimi-remote/gateway.js" && \
+            echo "UPLOAD_OK"
+        """.trimIndent()
+        var uploadCh: ChannelExec? = null
+        try {
+            uploadCh = session.openChannel("exec") as ChannelExec
+            uploadCh.setCommand(uploadCmd)
+            val outStream = uploadCh.outputStream
+            val inStream = uploadCh.inputStream
+            uploadCh.connect(8000)
+            outStream.write(gatewayBytes)
+            outStream.flush()
+            outStream.close()
+            val uploadOut = BufferedReader(InputStreamReader(inStream, Charsets.UTF_8)).use { it.readText().trim() }
+            publish(logLine = "网关脚本同步结果：$uploadOut (${gatewayBytes.size} bytes)")
+            if (!uploadOut.contains("UPLOAD_OK")) {
+                throw IllegalStateException("同步网关脚本到公司 Mac 失败：$uploadOut")
+            }
+        } finally {
+            try { uploadCh?.disconnect() } catch (_: Throwable) {}
+        }
+
+        // 2. Stop older gateway instances ONLY (never touching 哈基米.app or language_server) and launch updated gateway
+        val startCmd = """
+            NODE_BIN=""
+            for c in /opt/homebrew/bin/node /usr/local/bin/node "$(command -v node 2>/dev/null || true)"; do
+              if [ -n "${'$'}c" ] && [ -x "${'$'}c" ]; then NODE_BIN="${'$'}c"; break; fi
+            done
+            if [ -z "${'$'}NODE_BIN" ]; then
+              echo "MISSING_NODE"
+              exit 0
+            fi
+            pkill -f '\.hakimi-remote/gateway\.js' 2>/dev/null || true
+            pkill -f 'scripts/companion-gateway\.js' 2>/dev/null || true
+            sleep 0.4
+            nohup "${'$'}NODE_BIN" "${'$'}HOME/.hakimi-remote/gateway.js" --port $port >/tmp/hakimi-remote-gateway.log 2>&1 </dev/null &
+            echo "STARTED"
+        """.trimIndent()
+        var startCh: ChannelExec? = null
+        try {
+            startCh = session.openChannel("exec") as ChannelExec
+            startCh.setCommand(startCmd)
+            val inStream = startCh.inputStream
+            startCh.connect(8000)
+            val startOut = BufferedReader(InputStreamReader(inStream, Charsets.UTF_8)).use { it.readText().trim() }
+            publish(logLine = "远端网关重启结果：$startOut")
+            if (startOut.contains("MISSING_NODE")) {
+                throw IllegalStateException("公司 Mac 未检测到 Node.js，请确认已安装 Node >= 22.4")
+            }
+        } finally {
+            try { startCh?.disconnect() } catch (_: Throwable) {}
+        }
+    }
+}

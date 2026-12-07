@@ -1,0 +1,275 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const http = require('http');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const vm = require('vm');
+
+const gwMod = require('./gateway.js');
+
+function fetchRaw(port, reqPath, options = {}) {
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        hostname: '127.0.0.1',
+        port,
+        path: reqPath,
+        method: options.method || 'GET',
+        headers: options.headers || {},
+      },
+      (res) => {
+        let body = '';
+        res.on('data', (c) => { body += c; });
+        res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body }));
+      }
+    );
+    req.on('error', reject);
+    if (options.body) req.write(options.body);
+    req.end();
+  });
+}
+
+/**
+ * Build a minimal valid Chromium Pickle ASAR archive in memory for testing.
+ */
+function writeMiniAsar(asarPath, fileMap) {
+  const header = { files: {} };
+  const chunks = [];
+  let offset = 0;
+
+  for (const [rel, content] of Object.entries(fileMap)) {
+    const buf = Buffer.isBuffer(content) ? content : Buffer.from(String(content), 'utf8');
+    const parts = rel.split('/').filter(Boolean);
+    let node = header;
+    for (let i = 0; i < parts.length - 1; i++) {
+      if (!node.files[parts[i]]) node.files[parts[i]] = { files: {} };
+      node = node.files[parts[i]];
+    }
+    node.files[parts[parts.length - 1]] = { size: buf.length, offset: String(offset) };
+    chunks.push(buf);
+    offset += buf.length;
+  }
+
+  const headerStr = JSON.stringify(header);
+  const headerBuf = Buffer.from(headerStr, 'utf8');
+  const paddedLen = Math.ceil(headerBuf.length / 4) * 4;
+  const padding = Buffer.alloc(paddedLen - headerBuf.length);
+  const headerPayloadSize = 4 + paddedLen;
+  const headerSizeField = 4 + headerPayloadSize;
+
+  const pre = Buffer.alloc(16);
+  pre.writeUInt32LE(4, 0);
+  pre.writeUInt32LE(headerSizeField, 4);
+  pre.writeUInt32LE(headerPayloadSize, 8);
+  pre.writeUInt32LE(headerBuf.length, 12);
+
+  fs.writeFileSync(asarPath, Buffer.concat([pre, headerBuf, padding, ...chunks]));
+}
+
+test('official Antigravity.app path guard strictly blocks read-only access', () => {
+  assert.equal(gwMod.isOfficialAntigravityPath('/Applications/Antigravity.app/Contents/Resources/app.asar'), true);
+  assert.equal(gwMod.isOfficialAntigravityPath('/Applications/Antigravity.app.orig/Contents/Resources/app.asar'), true);
+  assert.equal(gwMod.isOfficialAntigravityPath('/Applications/哈基米.app/Contents/Resources/app.asar'), false);
+  assert.throws(() => {
+    gwMod.assertNotOfficialAntigravityPath('/Applications/Antigravity.app/Contents/Resources/app.asar');
+  }, /official Antigravity\.app/i);
+});
+
+test('patchMeterRendererForCompanion unlocks http on 127.0.0.1 only when __HAKIMI_COMPANION__ is true', () => {
+  const stockRenderer = `(function () {
+  'use strict';
+  if (location.protocol !== 'https:' || location.hostname !== '127.0.0.1') return;
+  globalThis.__RAN__ = true;
+})();`;
+
+  const patched = gwMod.patchMeterRendererForCompanion(stockRenderer);
+  assert.notEqual(patched, stockRenderer);
+  assert.equal(gwMod.patchMeterRendererForCompanion(patched), patched, 'patching must be idempotent');
+
+  // 1. Companion http on 127.0.0.1 -> allowed
+  const ctxOk = { location: { protocol: 'http:', hostname: '127.0.0.1' }, __HAKIMI_COMPANION__: true, __RAN__: false };
+  ctxOk.globalThis = ctxOk;
+  vm.runInNewContext(patched, ctxOk);
+  assert.equal(ctxOk.__RAN__, true);
+
+  // 2. Non-companion http on 127.0.0.1 -> blocked
+  const ctxNoFlag = { location: { protocol: 'http:', hostname: '127.0.0.1' }, __RAN__: false };
+  ctxNoFlag.globalThis = ctxNoFlag;
+  vm.runInNewContext(patched, ctxNoFlag);
+  assert.equal(ctxNoFlag.__RAN__, false);
+
+  // 3. Companion http on non-loopback host -> blocked
+  const ctxNonLoopback = { location: { protocol: 'http:', hostname: '10.0.0.1' }, __HAKIMI_COMPANION__: true, __RAN__: false };
+  ctxNonLoopback.globalThis = ctxNonLoopback;
+  vm.runInNewContext(patched, ctxNonLoopback);
+  assert.equal(ctxNonLoopback.__RAN__, false);
+
+  // 4. Desktop https on 127.0.0.1 -> allowed
+  const ctxDesktop = { location: { protocol: 'https:', hostname: '127.0.0.1' }, __RAN__: false };
+  ctxDesktop.globalThis = ctxDesktop;
+  vm.runInNewContext(patched, ctxDesktop);
+  assert.equal(ctxDesktop.__RAN__, true);
+});
+
+test('standalone gateway loads read-only from app.asar, exposes gatewayHash, patches meter.js, and guards mobile layout', async () => {
+  let mintedCount = 0;
+  const mockHub = http.createServer((req, res) => {
+    if (req.url === '/healthz') {
+      res.writeHead(200);
+      res.end('ok');
+      return;
+    }
+    if (req.url === '/auth/mint' && req.method === 'POST') {
+      assert.equal(req.headers['x-codeium-csrf-token'], 'mock-csrf-secret-xyz');
+      mintedCount++;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ bootstrapToken: `bt-tok-${mintedCount}` }));
+      return;
+    }
+    if (req.url === '/') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end('<!doctype html><html><head><title>Antigravity</title></head><body><div id="root"></div><script src="/main.js"></script></body></html>');
+      return;
+    }
+    if (req.url === '/main.js') {
+      res.writeHead(200, { 'Content-Type': 'application/javascript' });
+      res.end('console.log("hub-main");');
+      return;
+    }
+    res.writeHead(404);
+    res.end('not found');
+  });
+
+  await new Promise((r) => mockHub.listen(0, '127.0.0.1', r));
+  const mockHubPort = mockHub.address().port;
+
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'hakimi-remote-gw-'));
+  const tmpDaemon = path.join(tmpRoot, 'daemon');
+  const tmpCache = path.join(tmpRoot, 'asar-cache');
+  const mockAsar = path.join(tmpRoot, 'mock-hakimi.asar');
+  fs.mkdirSync(tmpDaemon, { recursive: true });
+
+  writeMiniAsar(mockAsar, {
+    'dist/asar-engine.js': 'module.exports = {};',
+    'dist/local-api.js': 'module.exports = {};',
+    'dist/meter-storage.js': 'module.exports = {};',
+    'dist/meter-quota-cycle.js': 'module.exports = {};',
+    'dist/meter-core.js': 'globalThis.__MOCK_METER_CORE__ = true;',
+    'dist/meter-renderer.js': "(function(){'use strict';if (location.protocol !== 'https:' || location.hostname !== '127.0.0.1') return;globalThis.__MOCK_RENDERER_RAN__ = true;})();",
+    'dist/modular-installer.js': "module.exports = { buildMarkdownMainWorldPatchScript: () => '/* md-fix-ok */' };",
+    'dist/modules-config.js': "let cfg = { modules: { chinese: { enabled: true, language: 'zh-CN' } } }; module.exports = { loadModulesConfig: () => cfg, saveModulesConfig: (c) => { cfg = c; }, normalizeClientLanguage: (v) => v === 'en' ? 'en' : 'zh-CN' };",
+    'dist/meter-collector.js': 'module.exports = { collectTokenHistoryAsync: async () => ({ schemaVersion: 1, planStatus: { tierName: "Ultra 20x" } }), recordModelCalls: () => ({ ok: true }), getPluginSettings: () => ({ ok: true, settings: {} }), savePluginSettings: () => ({ ok: true }) };',
+    'dist/i18n/i18n-runtime.js': 'globalThis.__MOCK_I18N_RUNTIME__ = !!globalThis.__AGY_I18N_DATA__;',
+    'dist/i18n/zh-CN.json': JSON.stringify({ exact: { Projects: '项目列表' }, patterns: [] }),
+  });
+
+  let gw = null;
+  try {
+    fs.writeFileSync(
+      path.join(tmpDaemon, `hub_${mockHubPort}.json`),
+      JSON.stringify({
+        pid: process.pid,
+        httpPort: mockHubPort,
+        httpsPort: mockHubPort - 1,
+        lsVersion: '2.38.0',
+        csrfToken: 'mock-csrf-secret-xyz',
+      })
+    );
+
+    gw = gwMod.createCompanionGatewayServer({
+      hostLabel: 'TEST-MAC',
+      hakimiAsarPath: mockAsar,
+      asarCacheDir: tmpCache,
+      resolveHub: () => gwMod.discoverLiveHub({
+        daemonDir: tmpDaemon,
+        checkPid: (pid) => pid === process.pid,
+      }),
+    });
+    const addr = await gw.listen(0);
+    assert.equal(addr.host, '127.0.0.1');
+
+    // 1. Non-loopback Host rejected
+    const badHost = await fetchRaw(addr.port, '/__hakimi__/health', { headers: { Host: 'evil.example.com' } });
+    assert.equal(badHost.status, 403);
+
+    // 2. Health includes gatewayHash and never leaks csrfToken
+    const health = await fetchRaw(addr.port, '/__hakimi__/health');
+    assert.equal(health.status, 200);
+    assert.equal(health.body.includes('mock-csrf-secret-xyz'), false);
+    const hj = JSON.parse(health.body);
+    assert.equal(hj.ok, true);
+    assert.equal(hj.hubAlive, true);
+    assert.equal(hj.asarReady, true);
+    assert.match(hj.gatewayHash, /^[a-f0-9]{64}$/);
+    assert.equal(hj.gatewayHash, gwMod.SELF_GATEWAY_HASH);
+
+    // 3. Root HTML injects bootstrap token & companion assets
+    const rootRes = await fetchRaw(addr.port, '/', { headers: { Accept: 'text/html' } });
+    assert.equal(rootRes.status, 200);
+    assert.match(rootRes.body, /bt-tok-1/);
+    assert.match(rootRes.body, /\/__hakimi__\/i18n\.js/);
+    assert.match(rootRes.body, /\/__hakimi__\/meter\.js/);
+
+    // 4. Assets verified
+    const mdRes = await fetchRaw(addr.port, '/__hakimi__/markdown-fix.js');
+    assert.equal(mdRes.status, 200);
+    assert.match(mdRes.body, /md-fix-ok/);
+
+    const i18nRes = await fetchRaw(addr.port, '/__hakimi__/i18n.js');
+    assert.equal(i18nRes.status, 200);
+    assert.match(i18nRes.body, /__AGY_I18N_DATA__/);
+    assert.match(i18nRes.body, /__AGY_I18N_CONFIG__/);
+    assert.match(i18nRes.body, /项目列表/);
+
+    const meterRes = await fetchRaw(addr.port, '/__hakimi__/meter.js');
+    assert.equal(meterRes.status, 200);
+    assert.match(meterRes.body, /__HAKIMI_COMPANION__/);
+
+    const cssRes = await fetchRaw(addr.port, '/__hakimi__/mobile.css');
+    assert.equal(cssRes.status, 200);
+    assert.equal(cssRes.body.includes('env(safe-area-inset-top'), false);
+    assert.match(cssRes.body, /mobile-title-bar.*first-child/);
+    assert.match(cssRes.body, /padding-right:\s*60px/);
+
+    // 5. Companion APIs work cleanly via ASAR-extracted modules
+    const tokRes = await fetchRaw(addr.port, '/__hakimi__/api/token-history', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+    });
+    assert.equal(tokRes.status, 200);
+    assert.equal(JSON.parse(tokRes.body).data.planStatus.tierName, 'Ultra 20x');
+
+    const modRes = await fetchRaw(addr.port, '/__hakimi__/api/modules-status', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+    });
+    assert.equal(modRes.status, 200);
+    assert.equal(JSON.parse(modRes.body).data.modules.chinese.language, 'zh-CN');
+  } finally {
+    if (gw) await gw.close();
+    await new Promise((r) => mockHub.close(r));
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('read-only ASAR loader works against real installed /Applications/哈基米.app when present', { skip: !fs.existsSync(gwMod.DEFAULT_HAKIMI_ASAR) }, () => {
+  const tmpCache = fs.mkdtempSync(path.join(os.tmpdir(), 'hakimi-real-asar-cache-'));
+  try {
+    const gw = gwMod.createCompanionGatewayServer({
+      hakimiAsarPath: gwMod.DEFAULT_HAKIMI_ASAR,
+      asarCacheDir: tmpCache,
+    });
+    const bundle = gw.resourceLoader.ensureLoaded();
+    assert.ok(bundle.i18nBundle.includes('__AGY_I18N_DATA__'));
+    assert.ok(bundle.meterBundle.includes('__HAKIMI_COMPANION__'));
+    assert.ok(bundle.markdownFixScript.length > 50);
+    assert.equal(typeof bundle.collectTokenHistoryAsync, 'function');
+  } finally {
+    fs.rmSync(tmpCache, { recursive: true, force: true });
+  }
+});
