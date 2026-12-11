@@ -12,6 +12,7 @@ import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
+import android.media.AudioManager
 import android.media.MediaRecorder
 import android.os.Build
 import android.os.Handler
@@ -68,9 +69,11 @@ class AssistPanelController(
     private val rootView: View,
     private val fromWakeWord: Boolean,
     private val fromSystemAssist: Boolean,
+    private val isOverlayDialogHost: Boolean,
     initialSystemScreenshotPath: String?,
     private val preCaptureFuture: Future<Pair<String, String>?>?,
     private val requestMicPermission: (() -> Unit)?,
+    private val onFallbackToActivityForMic: (() -> Unit)?,
     private val onDismissFinished: () -> Unit
 ) : TextToSpeech.OnInitListener {
 
@@ -155,9 +158,11 @@ class AssistPanelController(
     private var mediaRecorder: MediaRecorder? = null
     private var recordingFile: File? = null
     private var isRecording: Boolean = false
+    private var micStartPending: Boolean = false
     private var recordingStartedAtMs: Long = 0L
     private var speechDetected: Boolean = false
     private var lastLoudAtMs: Long = 0L
+    private var silencedFallbackTriggered: Boolean = false
 
     private var tts: TextToSpeech? = null
     private var ttsReady: Boolean = false
@@ -180,6 +185,17 @@ class AssistPanelController(
             if (amp > 1400) {
                 speechDetected = true
                 lastLoudAtMs = now
+            }
+
+            // Safeguard: if Android AudioPolicyService ever silences mic in overlay mode, never
+            // stall for 45s — immediately fall back to foreground AssistActivity for live audio.
+            if (isOverlayDialogHost && !speechDetected && !silencedFallbackTriggered &&
+                elapsedMs in 450L..2500L && amp == 0 && isMicSilencedBySystem()
+            ) {
+                silencedFallbackTriggered = true
+                cancelVoiceRecording()
+                onFallbackToActivityForMic?.invoke()
+                return
             }
 
             val silenceMs = if (speechDetected) now - lastLoudAtMs else 0L
@@ -908,9 +924,65 @@ class AssistPanelController(
         }
     }
 
+    private fun isMicSilencedBySystem(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return false
+        return try {
+            val am = appContext.getSystemService(AudioManager::class.java) ?: return false
+            am.activeRecordingConfigurations.any { it.isClientSilenced }
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
     private fun startVoiceRecording() {
+        if (isRecording || micStartPending || destroyed.get() || dismissing.get()) return
+        stopSpeaking()
+        if (isOverlayDialogHost && !WakeWordService.isForegroundActive && !HakimiVoiceInteractionService.isBound()) {
+            micStartPending = true
+            updateCompactHint("正在启动麦克风…")
+            val requested = WakeWordService.acquireAssistMicLease(appContext)
+            if (!requested) {
+                micStartPending = false
+                if (onFallbackToActivityForMic != null) {
+                    onFallbackToActivityForMic.invoke()
+                } else {
+                    beginMediaRecorderNow()
+                }
+                return
+            }
+            waitForMicFgsThenRecord(attempt = 0)
+            return
+        }
+        beginMediaRecorderNow()
+    }
+
+    private fun waitForMicFgsThenRecord(attempt: Int) {
+        if (destroyed.get() || dismissing.get() || !micStartPending) {
+            micStartPending = false
+            return
+        }
+        if (WakeWordService.isForegroundActive || HakimiVoiceInteractionService.isBound()) {
+            micStartPending = false
+            beginMediaRecorderNow()
+            return
+        }
+        if (attempt >= 12) { // ~360ms
+            micStartPending = false
+            if (onFallbackToActivityForMic != null) {
+                WakeWordService.releaseAssistMicLease(appContext)
+                onFallbackToActivityForMic.invoke()
+            } else {
+                beginMediaRecorderNow()
+            }
+            return
+        }
+        mainHandler.postDelayed({ waitForMicFgsThenRecord(attempt + 1) }, 30L)
+    }
+
+    private fun beginMediaRecorderNow() {
         if (isRecording || destroyed.get() || dismissing.get()) return
         stopSpeaking()
+        silencedFallbackTriggered = false
         val outFile = File(appContext.cacheDir, "assist_voice_${System.currentTimeMillis()}.m4a")
         try {
             val rec = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -953,6 +1025,7 @@ class AssistPanelController(
     }
 
     private fun cancelVoiceRecording() {
+        micStartPending = false
         mainHandler.removeCallbacks(amplitudeTick)
         isRecording = false
         try {
@@ -969,6 +1042,9 @@ class AssistPanelController(
         } catch (_: Throwable) {
         }
         recordingFile = null
+        if (isOverlayDialogHost) {
+            WakeWordService.releaseAssistMicLease(appContext)
+        }
         btnAssistMic.setBackgroundResource(R.drawable.bg_apple_mic_idle)
         btnAssistMic.setImageResource(R.drawable.ic_mic_sf)
         renderToggleIcons()
@@ -979,6 +1055,7 @@ class AssistPanelController(
 
     private fun stopRecordingAndSend() {
         if (!isRecording) return
+        micStartPending = false
         mainHandler.removeCallbacks(amplitudeTick)
         isRecording = false
         val durationMs = System.currentTimeMillis() - recordingStartedAtMs
@@ -993,6 +1070,9 @@ class AssistPanelController(
         }
         mediaRecorder = null
         recordingFile = null
+        if (isOverlayDialogHost) {
+            WakeWordService.releaseAssistMicLease(appContext)
+        }
 
         btnAssistMic.setBackgroundResource(R.drawable.bg_apple_mic_idle)
         btnAssistMic.setImageResource(R.drawable.ic_mic_sf)
@@ -1448,6 +1528,9 @@ class AssistPanelController(
         }
         workerExec.shutdownNow()
         modelExec.shutdownNow()
+        if (isOverlayDialogHost) {
+            WakeWordService.releaseAssistMicLease(appContext)
+        }
         WakeWordManager.resumeAfterAssist(appContext)
     }
 }

@@ -172,4 +172,12 @@ class WakeWordAndFlClashTest {
             )
         )
     }
+
+    @Test
+    fun wakeWordServiceKeepsRunningForWakeWordOrTemporaryAssistMicLease() {
+        assertTrue(WakeWordService.shouldKeepRunning(wakeWordEnabled = true, hasMicPermission = true, assistMicLease = false))
+        assertTrue(WakeWordService.shouldKeepRunning(wakeWordEnabled = false, hasMicPermission = true, assistMicLease = true))
+        assertFalse(WakeWordService.shouldKeepRunning(wakeWordEnabled = false, hasMicPermission = true, assistMicLease = false))
+        assertFalse(WakeWordService.shouldKeepRunning(wakeWordEnabled = true, hasMicPermission = false, assistMicLease = true))
+    }
 }

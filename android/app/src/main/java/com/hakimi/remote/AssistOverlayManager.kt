@@ -199,9 +199,31 @@ object AssistOverlayManager {
                 rootView = contentView,
                 fromWakeWord = fromWakeWord,
                 fromSystemAssist = fromSystemAssist,
+                isOverlayDialogHost = true,
                 initialSystemScreenshotPath = systemScreenshotPath,
                 preCaptureFuture = preCaptureFuture,
                 requestMicPermission = null,
+                onFallbackToActivityForMic = {
+                    try {
+                        dialog.dismiss()
+                    } catch (_: Throwable) {
+                    }
+                    val fallbackIntent = Intent(appCtx, AssistActivity::class.java).apply {
+                        addFlags(
+                            Intent.FLAG_ACTIVITY_NEW_TASK or
+                                Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                                Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                                Intent.FLAG_ACTIVITY_NO_ANIMATION
+                        )
+                        putExtra(AssistActivity.EXTRA_FORCE_ACTIVITY, true)
+                        putExtra(AssistActivity.EXTRA_FROM_WAKE_WORD, true)
+                        if (fromSystemAssist) putExtra(AssistActivity.EXTRA_FROM_SYSTEM_ASSIST, true)
+                    }
+                    try {
+                        appCtx.startActivity(fallbackIntent)
+                    } catch (_: Throwable) {
+                    }
+                },
                 onDismissFinished = {
                     try {
                         dialog.dismiss()

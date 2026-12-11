@@ -88,7 +88,9 @@ class AssistEdgeGestureService : Service() {
                 }
             }
         }.apply {
-            setBackgroundColor(Color.TRANSPARENT)
+            // 1/255 alpha is 100% invisible to the eye while ensuring SurfaceFlinger counts this
+            // TYPE_APPLICATION_OVERLAY window as actively visible for Android 15+ FGS exemptions.
+            setBackgroundColor(Color.argb(1, 0, 0, 0))
             isHapticFeedbackEnabled = true
         }
 
@@ -144,9 +146,13 @@ class AssistEdgeGestureService : Service() {
         try {
             wm.addView(view, params)
             sensorView = view
-            // Now that a visible TYPE_APPLICATION_OVERLAY window is attached, reconcile wake-word
-            // listening cleanly (also satisfies Android 15's overlay exemption if needed).
-            WakeWordManager.syncState(applicationContext, allowFgsStart = true)
+            // Wait briefly for SurfaceFlinger to commit the visible TYPE_APPLICATION_OVERLAY frame
+            // before starting WakeWordService (Android 15+/17 requires the overlay to be drawn).
+            mainHandler.postDelayed({
+                if (isRunning && sensorView != null) {
+                    WakeWordManager.syncState(applicationContext, allowFgsStart = true)
+                }
+            }, 450L)
         } catch (_: Throwable) {
             isRunning = false
             stopSelf()
@@ -205,7 +211,7 @@ class AssistEdgeGestureService : Service() {
         v.background = glow
         mainHandler.removeCallbacksAndMessages(null)
         mainHandler.postDelayed({
-            v.setBackgroundColor(Color.TRANSPARENT)
+            v.setBackgroundColor(Color.argb(1, 0, 0, 0))
         }, 1600L)
     }
 

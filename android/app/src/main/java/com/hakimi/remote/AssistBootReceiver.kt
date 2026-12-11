@@ -21,16 +21,17 @@ class AssistBootReceiver : BroadcastReceiver() {
         }
         try {
             val cfg = ConfigStore(context).load()
-            val edgeStarted = if (cfg.assistEdgeGestureEnabled && Settings.canDrawOverlays(context)) {
+            val edgeAlreadyRunning = AssistEdgeGestureService.isRunning
+            if (cfg.assistEdgeGestureEnabled && Settings.canDrawOverlays(context)) {
                 AssistEdgeGestureService.start(context, showHint = false)
-                true
-            } else {
-                AssistEdgeGestureService.isRunning
             }
             if (cfg.assistWakeWordEnabled) {
-                // If Default Digital Assistant is active, VoiceInteractionService hosts wake-word
-                // with zero FGS restriction; otherwise only attempt FGS when overlay is already active.
-                WakeWordManager.syncState(context, allowFgsStart = edgeStarted)
+                // If AssistEdgeGestureService was just started, it will invoke WakeWordManager
+                // once its visible TYPE_APPLICATION_OVERLAY frame is committed (~450ms). Only sync
+                // immediately here when VoiceInteractionService or overlay is already live.
+                if (HakimiVoiceInteractionService.isBound() || edgeAlreadyRunning) {
+                    WakeWordManager.syncState(context, allowFgsStart = edgeAlreadyRunning)
+                }
             }
         } catch (_: Throwable) {
         }

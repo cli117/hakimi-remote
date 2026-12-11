@@ -28,6 +28,7 @@ class AssistActivity : AppCompatActivity() {
         const val EXTRA_FROM_SYSTEM_ASSIST = "extra_from_system_assist"
         const val EXTRA_FROM_TILE = "extra_from_tile"
         const val EXTRA_FROM_WAKE_WORD = "extra_from_wake_word"
+        const val EXTRA_FORCE_ACTIVITY = "extra_force_activity"
 
         @Volatile
         private var activeRef: WeakReference<AssistActivity>? = null
@@ -60,10 +61,11 @@ class AssistActivity : AppCompatActivity() {
 
         val fromWakeWord = intent.getBooleanExtra(EXTRA_FROM_WAKE_WORD, false)
         val fromSystemAssist = intent.getBooleanExtra(EXTRA_FROM_SYSTEM_ASSIST, false)
+        val forceActivity = intent.getBooleanExtra(EXTRA_FORCE_ACTIVITY, false)
         val shotPath = pendingScreenshotPath
         pendingScreenshotPath = null
 
-        if (Settings.canDrawOverlays(this)) {
+        if (!forceActivity && Settings.canDrawOverlays(this)) {
             AssistOverlayManager.summon(
                 context = applicationContext,
                 fromWakeWord = fromWakeWord,
@@ -86,9 +88,11 @@ class AssistActivity : AppCompatActivity() {
             rootView = rootView,
             fromWakeWord = fromWakeWord,
             fromSystemAssist = fromSystemAssist,
+            isOverlayDialogHost = false,
             initialSystemScreenshotPath = shotPath,
             preCaptureFuture = null,
             requestMicPermission = { recordPermLauncher.launch(Manifest.permission.RECORD_AUDIO) },
+            onFallbackToActivityForMic = null,
             onDismissFinished = { finishWithoutAnimation() }
         )
 

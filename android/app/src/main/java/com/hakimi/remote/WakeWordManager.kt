@@ -155,14 +155,15 @@ object WakeWordManager {
         val hostedByAssistant = HakimiVoiceInteractionService.isBound()
         if (hostedByAssistant) {
             // System-bound VoiceInteractionService already hosts our process with assistant privileges;
-            // stop redundant FGS notification if it was previously running.
-            if (WakeWordService.isRunning) {
+            // stop redundant FGS notification if no assist mic lease is active.
+            if (WakeWordService.isRunning && !WakeWordService.assistMicLeaseActive) {
                 WakeWordService.stop(ctx)
             }
-        } else if (allowFgsStart && !WakeWordService.isRunning) {
+        } else if (allowFgsStart && !WakeWordService.isForegroundActive) {
             WakeWordService.startSafely(ctx)
         }
 
+        val hasMicHost = hostedByAssistant || WakeWordService.isForegroundActive
         val wantsAudio = shouldRunAudioLoop(
             wakeWordEnabled = cfg.assistWakeWordEnabled,
             hasMicPermission = hasRecordAudioPermission(ctx),
@@ -170,8 +171,16 @@ object WakeWordManager {
             screenOnlyMode = cfg.assistWakeWordScreenOnly,
             screenInteractive = isScreenInteractive(ctx)
         )
-        if (wantsAudio) {
+        if (wantsAudio && hasMicHost) {
             ensureAudioLoopRunning(ctx)
+        } else if (wantsAudio && !hasMicHost && allowFgsStart) {
+            // Wait briefly for WakeWordService.onCreate() -> startForeground(MICROPHONE) to complete
+            // instead of opening AudioRecord while AudioPolicyService would silence it.
+            mainHandler.postDelayed({
+                if (HakimiVoiceInteractionService.isBound() || WakeWordService.isForegroundActive) {
+                    syncState(ctx, allowFgsStart = false)
+                }
+            }, 250L)
         } else {
             stopAudioLoopOnly()
         }
@@ -210,7 +219,7 @@ object WakeWordManager {
         resumeRunnable = null
         stopAudioLoopOnly()
         unregisterScreenReceiver(context.applicationContext)
-        if (WakeWordService.isRunning) {
+        if (WakeWordService.isRunning && !WakeWordService.assistMicLeaseActive) {
             WakeWordService.stop(context.applicationContext)
         }
         if (releaseSpotter) {
