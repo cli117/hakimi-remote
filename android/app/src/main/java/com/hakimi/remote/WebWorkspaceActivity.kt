@@ -459,6 +459,7 @@ class WebWorkspaceActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         applySystemBarMode(store.load().hideStatusBar)
+        FlClashAutoStarter.ensureStartedAsync(this)
         AppUpdater.resumePendingInstallIfPermitted(this)
         ensureTunnelAliveOnResume()
     }

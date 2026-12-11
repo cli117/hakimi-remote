@@ -919,7 +919,7 @@ function tryTermuxWakeLock(enable) {
 }
 
 function parseArgs(argv) {
-  const out = { cmd: 'status', runtimeDir: DEFAULT_RUNTIME_DIR, port: DEFAULT_LOCAL_PORT };
+  const out = { cmd: 'status', runtimeDir: DEFAULT_RUNTIME_DIR, port: DEFAULT_LOCAL_PORT, wakeLock: false };
   const pos = [];
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -932,6 +932,7 @@ function parseArgs(argv) {
     else if (a === '--host-label' && argv[i + 1]) out.hostLabel = argv[++i];
     else if (a === '--force') out.force = true;
     else if (a === '--restart') out.restart = true;
+    else if (a === '--wake-lock') out.wakeLock = true;
     else if (!a.startsWith('-')) pos.push(a);
   }
   if (out.cmd !== 'internal-watch-ls' && pos.length) out.cmd = pos[0];
@@ -959,7 +960,9 @@ async function main() {
     return;
   }
   if (args.cmd === 'start') {
-    tryTermuxWakeLock(true);
+    if (args.wakeLock === true) {
+      tryTermuxWakeLock(true);
+    }
     const ls = await startLocalLs(paths, { forceRestart: args.force === true });
     const gw = await startLocalGateway(paths, {
       port: args.port,
@@ -1006,6 +1009,7 @@ module.exports = {
   findManagedLocalLsPids,
   findLiveLocalLs,
   stopLocalLs,
+  parseArgs,
   fetchLatestOfficialRelease,
   fetchLatestHakimiCommit,
   patchElfBinaryWithCore,

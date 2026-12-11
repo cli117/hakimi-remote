@@ -66,6 +66,7 @@ class AssistActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     companion object {
         const val EXTRA_FROM_SYSTEM_ASSIST = "extra_from_system_assist"
         const val EXTRA_FROM_TILE = "extra_from_tile"
+        const val EXTRA_FROM_WAKE_WORD = "extra_from_wake_word"
 
         @Volatile
         private var activeRef: WeakReference<AssistActivity>? = null
@@ -181,6 +182,10 @@ class AssistActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Synchronously release wake-word AudioRecord BEFORE MediaRecorder opens the microphone
+        WakeWordManager.pauseForAssist()
+        FlClashAutoStarter.ensureStartedAsync(this)
+
         setContentView(R.layout.activity_assist_overlay)
         activeRef = WeakReference(this)
 
@@ -208,7 +213,8 @@ class AssistActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         renderModelChipText()
         loadAvailableModelsAsync()
 
-        if (cfg.assistAutoListen) {
+        val triggeredByWakeWord = intent.getBooleanExtra(EXTRA_FROM_WAKE_WORD, false)
+        if (cfg.assistAutoListen || triggeredByWakeWord) {
             if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
                 PackageManager.PERMISSION_GRANTED
             ) {
@@ -226,8 +232,21 @@ class AssistActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        WakeWordManager.pauseForAssist()
+        FlClashAutoStarter.ensureStartedAsync(this)
         consumePendingScreenshotIfFresh()
         renderToggleIcons()
+        if (intent.getBooleanExtra(EXTRA_FROM_WAKE_WORD, false) &&
+            !isRecording &&
+            !isRequestBusy &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        ) {
+            mainHandler.postDelayed({
+                if (!destroyed.get() && !isRecording && !isRequestBusy) {
+                    startVoiceRecording()
+                }
+            }, 120L)
+        }
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
@@ -937,6 +956,20 @@ class AssistActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
         workerExec.execute {
             try {
+                // Ensure FlClash VPN is active before making cloud RPC calls via language_server
+                FlClashAutoStarter.ensureStartedAndWaitReady(
+                    context = applicationContext,
+                    maxWaitMs = 5_000L,
+                    onStarting = {
+                        runOnUiThread {
+                            if (!destroyed.get() && currentGen == pollGeneration) {
+                                updateCompactHint("正在自动开启 FlClash 代理…")
+                            }
+                        }
+                    }
+                )
+                if (destroyed.get() || currentGen != pollGeneration) return@execute
+
                 val port = resolveOrStartGatewayPort()
                 activePort = port
                 if (destroyed.get() || currentGen != pollGeneration) return@execute
@@ -1280,6 +1313,7 @@ class AssistActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         }
         workerExec.shutdownNow()
         modelExec.shutdownNow()
+        WakeWordManager.resumeAfterAssist(applicationContext)
         super.onDestroy()
     }
 }

@@ -25,6 +25,9 @@ data class TunnelConfig(
     val assistTtsEnabled: Boolean = true,
     val assistIncludeScreen: Boolean = true,
     val assistEdgeGestureEnabled: Boolean = false,
+    val assistWakeWordEnabled: Boolean = false,
+    val assistWakeWordScreenOnly: Boolean = true,
+    val autoStartFlClash: Boolean = true,
     val assistModelId: String = "",
     val assistModelLabel: String = "",
     val updateRepo: String = BuildConfig.DEFAULT_UPDATE_REPO
@@ -78,6 +81,9 @@ class ConfigStore(context: Context) {
         assistTtsEnabled = prefs.getBoolean("assistTtsEnabled", true),
         assistIncludeScreen = prefs.getBoolean("assistIncludeScreen", true),
         assistEdgeGestureEnabled = prefs.getBoolean("assistEdgeGestureEnabled", false),
+        assistWakeWordEnabled = prefs.getBoolean("assistWakeWordEnabled", false),
+        assistWakeWordScreenOnly = prefs.getBoolean("assistWakeWordScreenOnly", true),
+        autoStartFlClash = prefs.getBoolean("autoStartFlClash", true),
         assistModelId = prefs.getString("assistModelId", "") ?: "",
         assistModelLabel = prefs.getString("assistModelLabel", "") ?: "",
         updateRepo = prefs.getString("updateRepo", BuildConfig.DEFAULT_UPDATE_REPO)
@@ -110,6 +116,9 @@ class ConfigStore(context: Context) {
             .putBoolean("assistTtsEnabled", cfg.assistTtsEnabled)
             .putBoolean("assistIncludeScreen", cfg.assistIncludeScreen)
             .putBoolean("assistEdgeGestureEnabled", cfg.assistEdgeGestureEnabled)
+            .putBoolean("assistWakeWordEnabled", cfg.assistWakeWordEnabled)
+            .putBoolean("assistWakeWordScreenOnly", cfg.assistWakeWordScreenOnly)
+            .putBoolean("autoStartFlClash", cfg.autoStartFlClash)
             .putString("assistModelId", cfg.assistModelId.trim())
             .putString("assistModelLabel", cfg.assistModelLabel.trim())
             .putString("updateRepo", cfg.updateRepo.trim().ifEmpty { BuildConfig.DEFAULT_UPDATE_REPO })
@@ -138,6 +147,9 @@ class ConfigStore(context: Context) {
         ttsEnabled: Boolean? = null,
         includeScreen: Boolean? = null,
         edgeGestureEnabled: Boolean? = null,
+        wakeWordEnabled: Boolean? = null,
+        wakeWordScreenOnly: Boolean? = null,
+        autoStartFlClash: Boolean? = null,
         modelId: String? = null,
         modelLabel: String? = null
     ) {
@@ -146,6 +158,9 @@ class ConfigStore(context: Context) {
         if (ttsEnabled != null) editor.putBoolean("assistTtsEnabled", ttsEnabled)
         if (includeScreen != null) editor.putBoolean("assistIncludeScreen", includeScreen)
         if (edgeGestureEnabled != null) editor.putBoolean("assistEdgeGestureEnabled", edgeGestureEnabled)
+        if (wakeWordEnabled != null) editor.putBoolean("assistWakeWordEnabled", wakeWordEnabled)
+        if (wakeWordScreenOnly != null) editor.putBoolean("assistWakeWordScreenOnly", wakeWordScreenOnly)
+        if (autoStartFlClash != null) editor.putBoolean("autoStartFlClash", autoStartFlClash)
         if (modelId != null) editor.putString("assistModelId", modelId.trim())
         if (modelLabel != null) editor.putString("assistModelLabel", modelLabel.trim())
         editor.apply()

@@ -55,6 +55,12 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvAssistDefaultStatus: TextView
     private lateinit var swAssistAutoListen: MaterialSwitch
     private lateinit var swAssistEdgeGesture: MaterialSwitch
+    private lateinit var tvWakeWordSub: TextView
+    private lateinit var swAssistWakeWord: MaterialSwitch
+    private lateinit var layoutWakeWordScreenOnly: View
+    private lateinit var swAssistWakeWordScreenOnly: MaterialSwitch
+    private lateinit var tvAutoFlClashSub: TextView
+    private lateinit var swAutoStartFlClash: MaterialSwitch
     private lateinit var btnConnect: MaterialButton
     private lateinit var btnDisconnect: MaterialButton
     private lateinit var swUseJump: MaterialSwitch
@@ -130,6 +136,12 @@ class MainActivity : AppCompatActivity() {
         tvAssistDefaultStatus = findViewById(R.id.tvAssistDefaultStatus)
         swAssistAutoListen = findViewById(R.id.swAssistAutoListen)
         swAssistEdgeGesture = findViewById(R.id.swAssistEdgeGesture)
+        tvWakeWordSub = findViewById(R.id.tvWakeWordSub)
+        swAssistWakeWord = findViewById(R.id.swAssistWakeWord)
+        layoutWakeWordScreenOnly = findViewById(R.id.layoutWakeWordScreenOnly)
+        swAssistWakeWordScreenOnly = findViewById(R.id.swAssistWakeWordScreenOnly)
+        tvAutoFlClashSub = findViewById(R.id.tvAutoFlClashSub)
+        swAutoStartFlClash = findViewById(R.id.swAutoStartFlClash)
         btnConnect = findViewById(R.id.btnConnect)
         btnDisconnect = findViewById(R.id.btnDisconnect)
         swUseJump = findViewById(R.id.swUseJump)
@@ -205,6 +217,41 @@ class MainActivity : AppCompatActivity() {
                 AssistEdgeGestureService.stop(this)
             }
         }
+        swAssistWakeWord.setOnCheckedChangeListener { buttonView, checked ->
+            if (!buttonView.isPressed) return@setOnCheckedChangeListener
+            if (checked) {
+                if (WakeWordManager.hasRecordAudioPermission(this)) {
+                    store.saveAssistPrefs(wakeWordEnabled = true)
+                    layoutWakeWordScreenOnly.visibility = View.VISIBLE
+                    WakeWordManager.syncState(this, allowFgsStart = true)
+                    refreshWakeWordUi()
+                    Toast.makeText(this, "已开启离线语音唤醒：直接喊「嘿 Gemini」即可", Toast.LENGTH_LONG).show()
+                } else {
+                    store.saveAssistPrefs(wakeWordEnabled = true)
+                    ActivityCompat.requestPermissions(
+                        this,
+                        arrayOf(Manifest.permission.RECORD_AUDIO),
+                        1003
+                    )
+                }
+            } else {
+                store.saveAssistPrefs(wakeWordEnabled = false)
+                layoutWakeWordScreenOnly.visibility = View.GONE
+                WakeWordManager.stopAll(this, releaseSpotter = true)
+                refreshWakeWordUi()
+            }
+        }
+        swAssistWakeWordScreenOnly.setOnCheckedChangeListener { buttonView, checked ->
+            if (!buttonView.isPressed) return@setOnCheckedChangeListener
+            store.saveAssistPrefs(wakeWordScreenOnly = checked)
+            WakeWordManager.syncState(this, allowFgsStart = true)
+            refreshWakeWordUi()
+        }
+        swAutoStartFlClash.setOnCheckedChangeListener { buttonView, checked ->
+            if (!buttonView.isPressed) return@setOnCheckedChangeListener
+            store.saveAssistPrefs(autoStartFlClash = checked)
+            refreshAutoFlClashUi()
+        }
         findViewById<View>(R.id.rowSetDefaultAssist).setOnClickListener {
             openDefaultAssistantSettings()
         }
@@ -253,6 +300,7 @@ class MainActivity : AppCompatActivity() {
 
         btnConnect.setOnClickListener {
             stayOnConfig = false
+            FlClashAutoStarter.ensureStartedAsync(this)
             val curSnap = SshTunnelService.snapshot
             if (curSnap.phase == TunnelPhase.CONNECTED &&
                 curSnap.connectionMode == selectedMode &&
@@ -306,6 +354,8 @@ class MainActivity : AppCompatActivity() {
         refreshTermuxPermissionUi()
         refreshDefaultAssistantStatusUi()
         syncAssistEdgeGestureUi()
+        refreshWakeWordUi()
+        refreshAutoFlClashUi()
         AppUpdater.resumePendingInstallIfPermitted(this)
         val allowCold = !didAttemptColdReconnect
         didAttemptColdReconnect = true
@@ -320,11 +370,22 @@ class MainActivity : AppCompatActivity() {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode == 1002) {
             refreshTermuxPermissionUi()
+        } else if (requestCode == 1003) {
+            val granted = grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
+            if (granted) {
+                WakeWordManager.syncState(this, allowFgsStart = true)
+                Toast.makeText(this, "已开启离线语音唤醒：直接喊「嘿 Gemini」即可", Toast.LENGTH_LONG).show()
+            } else {
+                store.saveAssistPrefs(wakeWordEnabled = false)
+                Toast.makeText(this, "未授予麦克风权限，无法开启「嘿 Gemini」语音唤醒", Toast.LENGTH_LONG).show()
+            }
+            refreshWakeWordUi()
         }
     }
 
     private fun maybeAutoResumeOrConnect(cfg: TunnelConfig, allowColdReconnect: Boolean) {
         if (stayOnConfig) return
+        FlClashAutoStarter.ensureStartedAsync(this)
         val snap = SshTunnelService.snapshot
         when {
             snap.phase == TunnelPhase.CONNECTED && snap.localPort > 0 -> {
@@ -408,6 +469,10 @@ class MainActivity : AppCompatActivity() {
         etLocalWorkspace.setText(cfg.localWorkspaceDir)
         swAssistAutoListen.isChecked = cfg.assistAutoListen
         swAssistEdgeGesture.isChecked = cfg.assistEdgeGestureEnabled && Settings.canDrawOverlays(this)
+        swAssistWakeWord.isChecked = cfg.assistWakeWordEnabled && WakeWordManager.hasRecordAudioPermission(this)
+        swAssistWakeWordScreenOnly.isChecked = cfg.assistWakeWordScreenOnly
+        layoutWakeWordScreenOnly.visibility = if (swAssistWakeWord.isChecked) View.VISIBLE else View.GONE
+        swAutoStartFlClash.isChecked = cfg.autoStartFlClash
         swUseJump.isChecked = cfg.useJumpHost
         layoutJumpSection.visibility = if (cfg.useJumpHost) View.VISIBLE else View.GONE
         etJumpHost.setText(cfg.jumpHost)
@@ -514,6 +579,39 @@ class MainActivity : AppCompatActivity() {
             if (AssistEdgeGestureService.isRunning) {
                 AssistEdgeGestureService.stop(this)
             }
+        }
+    }
+
+    private fun refreshWakeWordUi() {
+        if (!::swAssistWakeWord.isInitialized) return
+        val cfg = store.load()
+        val hasMic = WakeWordManager.hasRecordAudioPermission(this)
+        val active = cfg.assistWakeWordEnabled && hasMic
+        swAssistWakeWord.isChecked = active
+        swAssistWakeWordScreenOnly.isChecked = cfg.assistWakeWordScreenOnly
+        layoutWakeWordScreenOnly.visibility = if (active) View.VISIBLE else View.GONE
+        if (active) {
+            WakeWordManager.syncState(this, allowFgsStart = true)
+            val err = WakeWordManager.lastError
+            tvWakeWordSub.text = when {
+                err.isNotBlank() -> err
+                cfg.assistWakeWordScreenOnly -> "监听中（亮屏生效，息屏省电暂停）· 重启自动恢复"
+                else -> "全天候离线监听中 · 重启后自动恢复"
+            }
+        } else {
+            tvWakeWordSub.text = "纯本地离线检测，重启后自动生效"
+        }
+    }
+
+    private fun refreshAutoFlClashUi() {
+        if (!::swAutoStartFlClash.isInitialized) return
+        val cfg = store.load()
+        swAutoStartFlClash.isChecked = cfg.autoStartFlClash
+        val installed = FlClashAutoStarter.isFlClashInstalled(this)
+        tvAutoFlClashSub.text = if (installed) {
+            "对「嘿 Gemini」、侧滑管家、打开主界面均生效"
+        } else {
+            "未检测到 FlClash（安装后将自动生效）"
         }
     }
 

@@ -6,6 +6,7 @@ dist/
 *.keystore
 
 # Android / Gradle build outputs
+android/.cache/
 android/.gradle/
 android/.kotlin/
 android/.idea/

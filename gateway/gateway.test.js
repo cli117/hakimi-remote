@@ -899,3 +899,12 @@ test('discoverLiveHub honors preferredPid and findManagedLocalLsPids finds orpha
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test('local-runtime start never acquires Termux wake lock unless --wake-lock is explicitly passed', () => {
+  assert.equal(lrMod.parseArgs(['start']).wakeLock, false);
+  assert.equal(lrMod.parseArgs(['start', '--port', '18081']).wakeLock, false);
+  assert.equal(lrMod.parseArgs(['start', '--wake-lock']).wakeLock, true);
+
+  const src = fs.readFileSync(path.join(__dirname, 'local-runtime.js'), 'utf8');
+  assert.match(src, /if\s*\(\s*args\.wakeLock\s*===\s*true\s*\)\s*\{\s*tryTermuxWakeLock\(true\);/);
+});

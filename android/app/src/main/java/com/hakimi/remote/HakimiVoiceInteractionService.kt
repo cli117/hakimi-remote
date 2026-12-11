@@ -22,17 +22,22 @@ class HakimiVoiceInteractionService : VoiceInteractionService() {
         @Volatile
         private var activeInstance: HakimiVoiceInteractionService? = null
 
+        fun isBound(): Boolean = activeInstance != null
+
         /**
          * Programmatically asks Android System Server to start our VoiceInteractionSession with
          * SHOW_WITH_SCREENSHOT. The OS captures the exact underlying screen BEFORE our assistant
          * UI is shown, guaranteeing zero self-occlusion and working without ADB.
          */
-        fun tryTriggerSystemAssistSession(): Boolean {
+        fun tryTriggerSystemAssistSession(fromWakeWord: Boolean = false): Boolean {
             val svc = activeInstance ?: return false
             return try {
                 val flags = VoiceInteractionSession.SHOW_WITH_ASSIST or
                     VoiceInteractionSession.SHOW_WITH_SCREENSHOT
-                svc.showSession(Bundle(), flags)
+                val args = Bundle().apply {
+                    if (fromWakeWord) putBoolean(AssistActivity.EXTRA_FROM_WAKE_WORD, true)
+                }
+                svc.showSession(args, flags)
                 true
             } catch (_: Throwable) {
                 false
@@ -43,10 +48,15 @@ class HakimiVoiceInteractionService : VoiceInteractionService() {
     override fun onReady() {
         super.onReady()
         activeInstance = this
+        // Android automatically binds the active Default Digital Assistant after reboot/unlock,
+        // so restoring offline wake-word listening here works reliably on Android 15+/17 without
+        // violating BOOT_COMPLETED microphone foreground service restrictions.
+        WakeWordManager.syncState(applicationContext, allowFgsStart = false)
     }
 
     override fun onShutdown() {
         if (activeInstance === this) activeInstance = null
+        WakeWordManager.syncState(applicationContext, allowFgsStart = true)
         super.onShutdown()
     }
 }
@@ -78,6 +88,7 @@ class HakimiVoiceInteractionSession(context: Context) : VoiceInteractionSession(
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var launchedForCurrentShow = false
+    private var currentShowFromWakeWord = false
 
     private val launchWithoutScreenshotRunnable = Runnable {
         launchAssistOverlayAndHide(null)
@@ -86,6 +97,7 @@ class HakimiVoiceInteractionSession(context: Context) : VoiceInteractionSession(
     override fun onShow(args: Bundle?, showFlags: Int) {
         super.onShow(args, showFlags)
         launchedForCurrentShow = false
+        currentShowFromWakeWord = args?.getBoolean(AssistActivity.EXTRA_FROM_WAKE_WORD, false) == true
 
         // Remove any stale screenshot before waiting for the fresh OS snapshot
         val screenFile = File(context.cacheDir, "assist_screen.jpg")
@@ -130,6 +142,9 @@ class HakimiVoiceInteractionSession(context: Context) : VoiceInteractionSession(
                     Intent.FLAG_ACTIVITY_CLEAR_TOP
             )
             putExtra(AssistActivity.EXTRA_FROM_SYSTEM_ASSIST, true)
+            if (currentShowFromWakeWord) {
+                putExtra(AssistActivity.EXTRA_FROM_WAKE_WORD, true)
+            }
         }
         try {
             context.startActivity(intent)

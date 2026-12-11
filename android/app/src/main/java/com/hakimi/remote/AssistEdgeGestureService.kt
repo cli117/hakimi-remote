@@ -144,6 +144,9 @@ class AssistEdgeGestureService : Service() {
         try {
             wm.addView(view, params)
             sensorView = view
+            // Now that a visible TYPE_APPLICATION_OVERLAY window is attached, reconcile wake-word
+            // listening cleanly (also satisfies Android 15's overlay exemption if needed).
+            WakeWordManager.syncState(applicationContext, allowFgsStart = true)
         } catch (_: Throwable) {
             isRunning = false
             stopSelf()
@@ -206,6 +209,8 @@ class AssistEdgeGestureService : Service() {
     }
 
     private fun launchAssistOverlay() {
+        // Ensure FlClash VPN is brought up in parallel if currently off
+        FlClashAutoStarter.ensureStartedAsync(this)
         // Prefer Android's native VoiceInteractionSession so the OS captures the underlying screen
         // BEFORE our floating capsule appears (zero self-occlusion, zero ADB needed).
         if (HakimiVoiceInteractionService.tryTriggerSystemAssistSession()) {
