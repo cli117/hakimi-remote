@@ -472,26 +472,13 @@ object WakeWordManager {
 
     private fun onWakeWordTriggered(ctx: Context) {
         triggerCrispHaptic(ctx)
-        // 1. Start FlClash silently in parallel if VPN is currently off
-        FlClashAutoStarter.ensureStartedAsync(ctx)
-        // 2. Summon Hakimi Assist overlay with zero-self-occlusion OS screenshot when possible
+        // 1. Prefer Android's native VoiceInteractionSession (zero-ADB clean screenshot) if bound
         if (HakimiVoiceInteractionService.tryTriggerSystemAssistSession(fromWakeWord = true)) {
+            FlClashAutoStarter.ensureStartedAsync(ctx)
             return
         }
-        val intent = Intent(ctx, AssistActivity::class.java).apply {
-            putExtra(AssistActivity.EXTRA_FROM_WAKE_WORD, true)
-            addFlags(
-                Intent.FLAG_ACTIVITY_NEW_TASK or
-                    Intent.FLAG_ACTIVITY_SINGLE_TOP or
-                    Intent.FLAG_ACTIVITY_CLEAR_TOP
-            )
-        }
-        try {
-            ctx.startActivity(intent)
-        } catch (e: Throwable) {
-            Log.e(TAG, "Failed to launch AssistActivity from wake word: ${e.message}")
-            resumeAfterAssist(ctx)
-        }
+        // 2. Otherwise summon via zero-zoom TYPE_APPLICATION_OVERLAY Dialog (pre-captures clean screen)
+        AssistOverlayManager.summon(ctx, fromWakeWord = true)
     }
 
     private fun triggerCrispHaptic(ctx: Context) {

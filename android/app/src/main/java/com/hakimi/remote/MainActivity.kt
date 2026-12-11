@@ -257,7 +257,7 @@ class MainActivity : AppCompatActivity() {
         }
         findViewById<View>(R.id.rowTryAssistOverlay).setOnClickListener {
             if (!HakimiVoiceInteractionService.tryTriggerSystemAssistSession()) {
-                startActivity(Intent(this, AssistActivity::class.java))
+                AssistOverlayManager.summon(this, fromWakeWord = false)
             }
         }
         findViewById<MaterialButton>(R.id.btnSaveLocalConfig).setOnClickListener {

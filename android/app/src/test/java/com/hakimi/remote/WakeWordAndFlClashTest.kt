@@ -1,5 +1,6 @@
 package com.hakimi.remote
 
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -128,6 +129,46 @@ class WakeWordAndFlClashTest {
                 pausedForAssist = false,
                 screenOnlyMode = false,
                 screenInteractive = true
+            )
+        )
+    }
+
+    @Test
+    fun assistOverlayPreCaptureDelayOnlyAppliesWhenLocalFallbackCaptureNeeded() {
+        // Screen vision on, no OS screenshot yet, local gateway available -> brief 140ms head start
+        assertEquals(
+            140L,
+            AssistOverlayManager.computePreCaptureDelayMs(
+                includeScreen = true,
+                hasSystemScreenshot = false,
+                canUseLocalPreCapture = true
+            )
+        )
+        // OS screenshot already delivered -> 0ms delay
+        assertEquals(
+            0L,
+            AssistOverlayManager.computePreCaptureDelayMs(
+                includeScreen = true,
+                hasSystemScreenshot = true,
+                canUseLocalPreCapture = true
+            )
+        )
+        // Screen vision disabled -> 0ms delay
+        assertEquals(
+            0L,
+            AssistOverlayManager.computePreCaptureDelayMs(
+                includeScreen = false,
+                hasSystemScreenshot = false,
+                canUseLocalPreCapture = true
+            )
+        )
+        // Remote mode without local pre-capture -> 0ms delay
+        assertEquals(
+            0L,
+            AssistOverlayManager.computePreCaptureDelayMs(
+                includeScreen = true,
+                hasSystemScreenshot = false,
+                canUseLocalPreCapture = false
             )
         )
     }

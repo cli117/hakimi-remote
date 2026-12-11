@@ -122,6 +122,7 @@ class HakimiVoiceInteractionSession(context: Context) : VoiceInteractionSession(
         if (!launchedForCurrentShow) {
             launchAssistOverlayAndHide(savedPath)
         } else if (!savedPath.isNullOrBlank()) {
+            AssistOverlayManager.notifySystemScreenshotReady(savedPath)
             AssistActivity.notifySystemScreenshotReady(savedPath)
         }
     }
@@ -131,25 +132,12 @@ class HakimiVoiceInteractionSession(context: Context) : VoiceInteractionSession(
         launchedForCurrentShow = true
         mainHandler.removeCallbacks(launchWithoutScreenshotRunnable)
 
-        if (!screenshotPath.isNullOrBlank()) {
-            AssistActivity.notifySystemScreenshotReady(screenshotPath)
-        }
-
-        val intent = Intent(context, AssistActivity::class.java).apply {
-            addFlags(
-                Intent.FLAG_ACTIVITY_NEW_TASK or
-                    Intent.FLAG_ACTIVITY_SINGLE_TOP or
-                    Intent.FLAG_ACTIVITY_CLEAR_TOP
-            )
-            putExtra(AssistActivity.EXTRA_FROM_SYSTEM_ASSIST, true)
-            if (currentShowFromWakeWord) {
-                putExtra(AssistActivity.EXTRA_FROM_WAKE_WORD, true)
-            }
-        }
-        try {
-            context.startActivity(intent)
-        } catch (_: Throwable) {
-        }
+        AssistOverlayManager.summon(
+            context = context,
+            fromWakeWord = currentShowFromWakeWord,
+            fromSystemAssist = true,
+            systemScreenshotPath = screenshotPath
+        )
 
         // Hide the invisible VoiceInteractionSession host window right away
         mainHandler.postDelayed({

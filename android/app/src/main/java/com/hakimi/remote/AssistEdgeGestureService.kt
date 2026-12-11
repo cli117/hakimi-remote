@@ -164,6 +164,7 @@ class AssistEdgeGestureService : Service() {
             wm.updateViewLayout(view, updated)
         } catch (_: Throwable) {
         }
+        AssistOverlayManager.onConfigurationChanged()
     }
 
     private fun createEdgeParams(widthPx: Int, heightPx: Int): WindowManager.LayoutParams {
@@ -209,24 +210,13 @@ class AssistEdgeGestureService : Service() {
     }
 
     private fun launchAssistOverlay() {
-        // Ensure FlClash VPN is brought up in parallel if currently off
-        FlClashAutoStarter.ensureStartedAsync(this)
-        // Prefer Android's native VoiceInteractionSession so the OS captures the underlying screen
-        // BEFORE our floating capsule appears (zero self-occlusion, zero ADB needed).
+        // Prefer Android's native VoiceInteractionSession when bound for zero-ADB OS screenshot
         if (HakimiVoiceInteractionService.tryTriggerSystemAssistSession()) {
+            FlClashAutoStarter.ensureStartedAsync(this)
             return
         }
-        val intent = Intent(this, AssistActivity::class.java).apply {
-            addFlags(
-                Intent.FLAG_ACTIVITY_NEW_TASK or
-                    Intent.FLAG_ACTIVITY_SINGLE_TOP or
-                    Intent.FLAG_ACTIVITY_CLEAR_TOP
-            )
-        }
-        try {
-            startActivity(intent)
-        } catch (_: Throwable) {
-        }
+        // Summon directly into zero-zoom TYPE_APPLICATION_OVERLAY Dialog (with clean pre-capture)
+        AssistOverlayManager.summon(this, fromWakeWord = false)
     }
 
     override fun onDestroy() {
