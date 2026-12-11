@@ -1202,6 +1202,9 @@ class AssistActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             }.start()
         }
         if (targetPort > 0) {
+            if (cfg.isLocalMode() && snap.phase != TunnelPhase.CONNECTED && snap.phase != TunnelPhase.CONNECTING) {
+                SshTunnelService.startTunnel(applicationContext)
+            }
             val intent = Intent(this, WebWorkspaceActivity::class.java).apply {
                 putExtra(WebWorkspaceActivity.EXTRA_PORT, targetPort)
                 if (cid.isNotBlank()) {

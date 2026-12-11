@@ -510,6 +510,7 @@ class SshTunnelService : Service() {
         )
         try {
             val bundled = loadBundledGateway()
+            val bundledLocalRuntime = loadBundledLocalRuntime()
             var health = probeGatewayHealth(port)
             val alreadyLive = health != null &&
                 health.optString("mode", "") == "local" &&
@@ -528,7 +529,7 @@ class SshTunnelService : Service() {
                         message = "正在同步最新版内置网关到平板本机…",
                         logLine = "检测到本机网关版本差异，自动同步内置 gateway.js (${bundled.second.take(10)})"
                     )
-                    syncBundledLocalGatewayAndStart(port, workspaceDir, bundled.first)
+                    syncBundledLocalGatewayAndStart(port, workspaceDir, bundled.first, bundledLocalRuntime?.first)
                 } else {
                     false
                 }
@@ -597,14 +598,16 @@ class SshTunnelService : Service() {
     private fun syncBundledLocalGatewayAndStart(
         port: Int,
         workspaceDir: String,
-        gatewayBytes: ByteArray
+        gatewayBytes: ByteArray,
+        localRuntimeBytes: ByteArray? = null
     ): Boolean {
         if (!isTermuxInstalled(this) || !hasTermuxRunCommandPermission(this)) return false
         val tokenBytes = ByteArray(16)
         SecureRandom().nextBytes(tokenBytes)
         val token = tokenBytes.joinToString("") { "%02x".format(it) }
+        val expectedRequests = if (localRuntimeBytes != null) 2 else 1
         val server = try {
-            ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).apply {
+            ServerSocket(0, 4, InetAddress.getByName("127.0.0.1")).apply {
                 soTimeout = 10_000
             }
         } catch (_: Throwable) {
@@ -613,22 +616,29 @@ class SshTunnelService : Service() {
         val syncPort = server.localPort
         val serveThread = Thread {
             try {
-                server.accept().use { sock ->
-                    sock.soTimeout = 4_000
-                    val reader = BufferedReader(InputStreamReader(sock.getInputStream(), Charsets.UTF_8))
-                    val reqLine = reader.readLine().orEmpty()
-                    val out = sock.getOutputStream()
-                    if (reqLine.startsWith("GET /$token ")) {
-                        val header = "HTTP/1.1 200 OK\r\n" +
-                            "Content-Type: application/javascript; charset=utf-8\r\n" +
-                            "Content-Length: ${gatewayBytes.size}\r\n" +
-                            "Connection: close\r\n\r\n"
-                        out.write(header.toByteArray(Charsets.UTF_8))
-                        out.write(gatewayBytes)
-                    } else {
-                        out.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n".toByteArray(Charsets.UTF_8))
+                for (i in 0 until expectedRequests) {
+                    server.accept().use { sock ->
+                        sock.soTimeout = 4_000
+                        val reader = BufferedReader(InputStreamReader(sock.getInputStream(), Charsets.UTF_8))
+                        val reqLine = reader.readLine().orEmpty()
+                        val out = sock.getOutputStream()
+                        val payload = when {
+                            reqLine.startsWith("GET /$token/gateway.js ") || reqLine.startsWith("GET /$token ") -> gatewayBytes
+                            localRuntimeBytes != null && reqLine.startsWith("GET /$token/local-runtime.js ") -> localRuntimeBytes
+                            else -> null
+                        }
+                        if (payload != null) {
+                            val header = "HTTP/1.1 200 OK\r\n" +
+                                "Content-Type: application/javascript; charset=utf-8\r\n" +
+                                "Content-Length: ${payload.size}\r\n" +
+                                "Connection: close\r\n\r\n"
+                            out.write(header.toByteArray(Charsets.UTF_8))
+                            out.write(payload)
+                        } else {
+                            out.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n".toByteArray(Charsets.UTF_8))
+                        }
+                        out.flush()
                     }
-                    out.flush()
                 }
             } catch (_: Throwable) {
             } finally {
@@ -641,14 +651,21 @@ class SshTunnelService : Service() {
         serveThread.isDaemon = true
         serveThread.start()
 
+        val syncRuntimeLine = if (localRuntimeBytes != null) {
+            """curl -fsSL "http://127.0.0.1:$syncPort/$token/local-runtime.js" -o "${'$'}HOME/.hakimi-local/local-runtime.js.tmp" && mv -f "${'$'}HOME/.hakimi-local/local-runtime.js.tmp" "${'$'}HOME/.hakimi-local/local-runtime.js""""
+        } else {
+            ":"
+        }
+
         val bashScript = """
             set -e
             export PREFIX=/data/data/com.termux/files/usr
             export HOME=/data/data/com.termux/files/home
             export PATH="${'$'}PREFIX/bin:${'$'}PATH"
             mkdir -p "${'$'}HOME/.hakimi-local"
-            curl -fsSL "http://127.0.0.1:$syncPort/$token" -o "${'$'}HOME/.hakimi-local/gateway.js.tmp"
+            curl -fsSL "http://127.0.0.1:$syncPort/$token/gateway.js" -o "${'$'}HOME/.hakimi-local/gateway.js.tmp"
             mv -f "${'$'}HOME/.hakimi-local/gateway.js.tmp" "${'$'}HOME/.hakimi-local/gateway.js"
+            $syncRuntimeLine
             for d in /proc/[0-9]*; do
               p="${'$'}{d#/proc/}"
               [ "${'$'}p" = "${'$'}${'$'}" ] && continue
@@ -733,6 +750,16 @@ class SshTunnelService : Service() {
         return try {
             val bytes = assets.open("gateway.js").use { it.readBytes() }
             val hash = assets.open("gateway.sha256").bufferedReader(Charsets.UTF_8).use { it.readText().trim() }
+            if (bytes.isEmpty()) null else Pair(bytes, hash)
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun loadBundledLocalRuntime(): Pair<ByteArray, String>? {
+        return try {
+            val bytes = assets.open("local-runtime.js").use { it.readBytes() }
+            val hash = assets.open("local-runtime.sha256").bufferedReader(Charsets.UTF_8).use { it.readText().trim() }
             if (bytes.isEmpty()) null else Pair(bytes, hash)
         } catch (_: Throwable) {
             null

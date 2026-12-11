@@ -710,3 +710,192 @@ test('assistant overlay APIs (assist-ask, assist-poll, assist-cancel) select aud
     await new Promise((r) => mockHub.close(r));
   }
 });
+
+test('injectCompanionAssetsIntoHtml always replaces stale #t= token while keeping other hash params', () => {
+  const html = '<html><head><title>Test</title></head><body></body></html>';
+  const injected = gwMod.injectCompanionAssetsIntoHtml(html, 'fresh-tok-999');
+  const scriptMatch = injected.match(/<script>([\s\S]*?)<\/script>/);
+  assert.ok(scriptMatch);
+
+  // Case 1: stale #t=old -> overwritten with fresh-tok-999
+  let replaced1 = '';
+  vm.runInNewContext(scriptMatch[1], {
+    location: { pathname: '/c/abc', search: '', hash: '#t=expired-old-111' },
+    history: { replaceState: (_s, _t, u) => { replaced1 = u; } },
+  });
+  assert.equal(replaced1, '/c/abc#t=fresh-tok-999');
+
+  // Case 2: mixed hash params -> preserves foo=1, replaces t=
+  let replaced2 = '';
+  vm.runInNewContext(scriptMatch[1], {
+    location: { pathname: '/', search: '?x=1', hash: '#foo=1&t=old&bar=2' },
+    history: { replaceState: (_s, _t, u) => { replaced2 = u; } },
+  });
+  assert.equal(replaced2, '/?x=1#foo=1&bar=2&t=fresh-tok-999');
+});
+
+test('isGetAuthStatusValid decodes JSON and Connect protobuf responses accurately', () => {
+  // JSON cases
+  assert.equal(
+    gwMod.isGetAuthStatusValid(200, 'application/json', Buffer.from(JSON.stringify({ authResult: { hasValidAuth: true } }))),
+    true
+  );
+  assert.equal(
+    gwMod.isGetAuthStatusValid(200, 'application/json', Buffer.from(JSON.stringify({ authResult: { hasValidAuth: false } }))),
+    false
+  );
+  assert.equal(gwMod.isGetAuthStatusValid(502, 'application/json', Buffer.from('{}')), false);
+
+  // Real unary application/proto wire bytes: field 1 (authResult) -> field 1 (hasValidAuth=true)
+  const validProto = Buffer.from([0x0a, 0x02, 0x08, 0x01]);
+  const invalidProto = Buffer.from([0x0a, 0x00]);
+  const falseProto = Buffer.from([0x0a, 0x02, 0x08, 0x00]);
+  assert.equal(gwMod.isGetAuthStatusValid(200, 'application/proto', validProto), true);
+  assert.equal(gwMod.isGetAuthStatusValid(200, 'application/proto', invalidProto), false);
+  assert.equal(gwMod.isGetAuthStatusValid(200, 'application/proto', falseProto), false);
+
+  // Connect streaming frame envelope (application/connect+proto)
+  const framedValid = Buffer.concat([Buffer.from([0x00, 0x00, 0x00, 0x00, validProto.length]), validProto]);
+  assert.equal(gwMod.isGetAuthStatusValid(200, 'application/connect+proto', framedValid), true);
+});
+
+test('local gateway retries transient GetAuthStatus false-negative once token file exists, without spoofing real sign-out', async () => {
+  let authHits = 0;
+  let modeBehavior = 'flaky_proto';
+  const validProto = Buffer.from([0x0a, 0x02, 0x08, 0x01]);
+  const emptyProto = Buffer.from([0x0a, 0x00]);
+
+  const mockHub = http.createServer((req, res) => {
+    if (req.url === '/healthz') {
+      res.writeHead(200);
+      return res.end('ok');
+    }
+    if (req.url === '/exa.language_server_pb.LanguageServerService/GetAuthStatus') {
+      authHits++;
+      if (modeBehavior === 'flaky_proto') {
+        if (authHits === 1) {
+          res.writeHead(200, { 'Content-Type': 'application/proto' });
+          return res.end(emptyProto);
+        }
+        res.writeHead(200, { 'Content-Type': 'application/proto' });
+        return res.end(validProto);
+      }
+      // Always invalid (genuinely revoked or signed out)
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ authResult: { hasValidAuth: false } }));
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((r) => mockHub.listen(0, '127.0.0.1', r));
+  const hubPort = mockHub.address().port;
+
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'hakimi-auth-retry-'));
+  const tokenPath = path.join(tmpRoot, 'oauth-token');
+  fs.writeFileSync(tokenPath, 'valid-local-token', { mode: 0o600 });
+
+  const gw = gwMod.createCompanionGatewayServer({
+    mode: 'local',
+    oauthTokenPath: tokenPath,
+    authRetryDelaysMs: [10, 10],
+    resolveHub: async () => ({ pid: process.pid, httpPort: hubPort, httpsPort: hubPort + 1, lsVersion: '2.39.0', csrfToken: 't' }),
+  });
+
+  try {
+    const addr = await gw.listen(0);
+
+    // 1. Flaky attempt #1 returns empty proto -> gateway retries and gets genuine validProto on attempt #2
+    authHits = 0;
+    modeBehavior = 'flaky_proto';
+    const r1 = await fetchRaw(addr.port, '/exa.language_server_pb.LanguageServerService/GetAuthStatus', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/proto' },
+      body: '',
+    });
+    assert.equal(r1.status, 200);
+    assert.equal(authHits, 2);
+    assert.equal(gwMod.isGetAuthStatusValid(r1.status, r1.headers['content-type'], Buffer.from(r1.body, 'binary')), true);
+
+    // 2. Genuinely revoked token (all attempts fail) -> retries twice then truthfully returns hasValidAuth: false
+    authHits = 0;
+    modeBehavior = 'always_invalid';
+    const r2 = await fetchRaw(addr.port, '/exa.language_server_pb.LanguageServerService/GetAuthStatus', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+    });
+    assert.equal(r2.status, 200);
+    assert.equal(authHits, 3);
+    assert.equal(JSON.parse(r2.body).authResult.hasValidAuth, false);
+
+    // 3. No local token file (signed out) -> zero retries, immediate passthrough
+    fs.rmSync(tokenPath, { force: true });
+    authHits = 0;
+    const r3 = await fetchRaw(addr.port, '/exa.language_server_pb.LanguageServerService/GetAuthStatus', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+    });
+    assert.equal(r3.status, 200);
+    assert.equal(authHits, 1);
+    assert.equal(JSON.parse(r3.body).authResult.hasValidAuth, false);
+  } finally {
+    await gw.close();
+    await new Promise((r) => mockHub.close(r));
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('discoverLiveHub honors preferredPid and findManagedLocalLsPids finds orphan watchers in /proc', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'hakimi-orphan-test-'));
+  const tmpDaemon = path.join(tmpRoot, 'daemon');
+  const tmpRuntime = path.join(tmpRoot, 'rt');
+  const fakeProc = path.join(tmpRoot, 'proc');
+  fs.mkdirSync(tmpDaemon, { recursive: true });
+  fs.mkdirSync(path.join(tmpRuntime, 'state'), { recursive: true });
+  fs.mkdirSync(path.join(fakeProc, '6366'), { recursive: true });
+  fs.mkdirSync(path.join(fakeProc, '6373'), { recursive: true });
+  fs.mkdirSync(path.join(fakeProc, '9999'), { recursive: true });
+
+  try {
+    // 1. discoverLiveHub prefers preferredPid even if another file is newer
+    fs.writeFileSync(
+      path.join(tmpDaemon, 'ls_aaaa1111.json'),
+      JSON.stringify({ pid: 25155, httpPort: 39151, csrfToken: 'tok-a' })
+    );
+    fs.writeFileSync(
+      path.join(tmpDaemon, 'hub_6373.json'),
+      JSON.stringify({ pid: 6373, httpPort: 45805, csrfToken: 'tok-b' })
+    );
+    const chosen = await gwMod.discoverLiveHub({
+      daemonDir: tmpDaemon,
+      preferredPid: 25155,
+      checkPid: () => true,
+      checkHealth: async () => true,
+    });
+    assert.equal(chosen.pid, 25155);
+
+    // 2. findManagedLocalLsPids picks up saved watcherPid + orphaned /proc watcher & LS, ignoring unrelated PID 9999
+    const paths = lrMod.getRuntimePaths(tmpRuntime);
+    paths.daemonDir = tmpDaemon;
+    fs.writeFileSync(paths.lsPidFile, JSON.stringify({ pid: 25155, watcherPid: 25142 }));
+    fs.writeFileSync(
+      path.join(fakeProc, '6366', 'cmdline'),
+      `node\0${tmpRuntime}/local-runtime.js\0--internal-watch-ls\0--runtime-dir\0${tmpRuntime}\0`
+    );
+    fs.writeFileSync(
+      path.join(fakeProc, '6373', 'cmdline'),
+      `ld-linux-aarch64.so.1\0${paths.lsBinary}\0--standalone\0`
+    );
+    fs.writeFileSync(path.join(fakeProc, '9999', 'cmdline'), 'sleep\x0060\x00');
+
+    const pids = lrMod.findManagedLocalLsPids(paths, { procDir: fakeProc });
+    assert.equal(pids.has(25155), true);
+    assert.equal(pids.has(25142), true);
+    assert.equal(pids.has(6366), true);
+    assert.equal(pids.has(6373), true);
+    assert.equal(pids.has(9999), false);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});

@@ -416,6 +416,8 @@ async function findLiveLocalLs(paths) {
   } catch {
     return null;
   }
+  const saved = readJsonSafe(paths.lsPidFile);
+  const preferredPid = Number(saved?.pid || 0);
   const cands = [];
   for (const name of files) {
     const full = path.join(paths.daemonDir, name);
@@ -427,7 +429,11 @@ async function findLiveLocalLs(paths) {
       }
     } catch {}
   }
-  cands.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  cands.sort(
+    (a, b) =>
+      (Number(preferredPid > 0 && Number(b.pid) === preferredPid) - Number(preferredPid > 0 && Number(a.pid) === preferredPid)) ||
+      (b.mtimeMs - a.mtimeMs)
+  );
   for (const c of cands) {
     if (!isPidAlive(c.pid)) continue;
     const probe = await probeLocalHttp(c.httpPort, '/healthz', 1500);
@@ -436,10 +442,11 @@ async function findLiveLocalLs(paths) {
   return null;
 }
 
-async function stopLocalLs(paths) {
+function findManagedLocalLsPids(paths, options = {}) {
   const pids = new Set();
   const saved = readJsonSafe(paths.lsPidFile);
   if (saved?.pid) pids.add(Number(saved.pid));
+  if (saved?.watcherPid) pids.add(Number(saved.watcherPid));
   if (fs.existsSync(paths.daemonDir)) {
     for (const f of fs.readdirSync(paths.daemonDir)) {
       if (!/^(?:hub_\d+|ls_[a-f0-9]+)\.json$/i.test(f)) continue;
@@ -447,6 +454,33 @@ async function stopLocalLs(paths) {
       if (d?.pid) pids.add(Number(d.pid));
     }
   }
+  const procDir = options.procDir || '/proc';
+  const scanProc = options.procDir ? fs.existsSync(procDir) : (process.platform === 'linux' && fs.existsSync(procDir));
+  if (scanProc) {
+    const rootMarker = paths.root;
+    const binMarker = paths.lsBinary;
+    try {
+      for (const entry of fs.readdirSync(procDir)) {
+        if (!/^\d+$/.test(entry)) continue;
+        const pid = Number(entry);
+        if (!pid || pid === process.pid) continue;
+        try {
+          const cmd = fs.readFileSync(path.join(procDir, entry, 'cmdline'), 'utf8').replace(/\0+/g, ' ');
+          const isManagedWatcher = cmd.includes('--internal-watch-ls') && cmd.includes(rootMarker);
+          const isManagedLs = cmd.includes(binMarker);
+          if (isManagedWatcher || isManagedLs) {
+            pids.add(pid);
+          }
+        } catch {}
+      }
+    } catch {}
+  }
+  pids.delete(process.pid);
+  return pids;
+}
+
+async function stopLocalLs(paths) {
+  const pids = findManagedLocalLsPids(paths);
   for (const pid of pids) {
     if (!isPidAlive(pid)) continue;
     try {
@@ -466,7 +500,7 @@ async function stopLocalLs(paths) {
   }
   if (fs.existsSync(paths.daemonDir)) {
     for (const f of fs.readdirSync(paths.daemonDir)) {
-      if (!/^ls_[a-f0-9]+\.json$/i.test(f)) continue;
+      if (!/^(?:hub_\d+|ls_[a-f0-9]+)\.json$/i.test(f)) continue;
       const full = path.join(paths.daemonDir, f);
       const d = readJsonSafe(full);
       if (!d?.pid || !isPidAlive(d.pid)) {
@@ -502,9 +536,7 @@ async function startLocalLs(paths, options = {}) {
   if (existing && !options.forceRestart) {
     return { alreadyRunning: true, ...existing };
   }
-  if (options.forceRestart) {
-    await stopLocalLs(paths);
-  }
+  await stopLocalLs(paths);
   if (!fs.existsSync(paths.lsBinary)) {
     throw new Error(`未找到本机引擎 ${paths.lsBinary}，请先执行更新拉取官方内核`);
   }
@@ -971,6 +1003,9 @@ module.exports = {
   isAllowedOpenSignInUrl,
   compareSemver,
   getRuntimePaths,
+  findManagedLocalLsPids,
+  findLiveLocalLs,
+  stopLocalLs,
   fetchLatestOfficialRelease,
   fetchLatestHakimiCommit,
   patchElfBinaryWithCore,

@@ -22,7 +22,7 @@ const net = require('net');
 const crypto = require('crypto');
 const { execFileSync, spawn } = require('child_process');
 
-const GATEWAY_VERSION = '1.2.1';
+const GATEWAY_VERSION = '1.2.2';
 const DEFAULT_GATEWAY_PORT = 18080;
 const DEFAULT_HAKIMI_ASAR = '/Applications/哈基米.app/Contents/Resources/app.asar';
 const HUB_CACHE_TTL_MS = 5000;
@@ -456,6 +456,7 @@ async function checkHubHealthz(httpPort) {
 async function discoverLiveHub(options = {}) {
   const daemonDir = options.daemonDir || path.join(os.homedir(), '.gemini', 'antigravity', 'daemon');
   const appDataDir = options.appDataDir || 'antigravity';
+  const preferredPid = Number(options.preferredPid || 0);
   const checkPid = typeof options.checkPid === 'function'
     ? options.checkPid
     : (pid) => isHubProcessAlive(pid, appDataDir);
@@ -487,7 +488,12 @@ async function discoverLiveHub(options = {}) {
     } catch {}
   }
 
-  candidates.sort((a, b) => (Number(b.isHubFile) - Number(a.isHubFile)) || (b.mtimeMs - a.mtimeMs));
+  candidates.sort(
+    (a, b) =>
+      (Number(preferredPid > 0 && b.pid === preferredPid) - Number(preferredPid > 0 && a.pid === preferredPid)) ||
+      (Number(b.isHubFile) - Number(a.isHubFile)) ||
+      (b.mtimeMs - a.mtimeMs)
+  );
   for (const cand of candidates) {
     if (!checkPid(cand.pid)) continue;
     const healthy = await checkHealth(cand.httpPort);
@@ -956,10 +962,156 @@ function buildCompanionI18nBundleFromSources(dictRaw, runtimeRaw) {
 `;
 }
 
+function readProtoVarint(buf, offset) {
+  let result = 0;
+  let shift = 0;
+  let pos = offset;
+  while (pos < buf.length && shift < 35) {
+    const b = buf[pos++];
+    result |= (b & 0x7f) << shift;
+    if ((b & 0x80) === 0) return { value: result >>> 0, nextOffset: pos };
+    shift += 7;
+  }
+  return null;
+}
+
+function skipProtoField(buf, offset, wireType) {
+  if (wireType === 0) {
+    const v = readProtoVarint(buf, offset);
+    return v ? v.nextOffset : -1;
+  }
+  if (wireType === 1) return offset + 8 <= buf.length ? offset + 8 : -1;
+  if (wireType === 2) {
+    const len = readProtoVarint(buf, offset);
+    if (!len) return -1;
+    const end = len.nextOffset + len.value;
+    return end <= buf.length ? end : -1;
+  }
+  if (wireType === 5) return offset + 4 <= buf.length ? offset + 4 : -1;
+  return -1;
+}
+
+/**
+ * Checks whether a GetAuthStatus RPC response (JSON or Connect binary protobuf)
+ * genuinely reports authResult.hasValidAuth === true.
+ */
+function isGetAuthStatusValid(statusCode, contentType, bodyBuf) {
+  if (statusCode !== 200 || !Buffer.isBuffer(bodyBuf) || bodyBuf.length === 0) return false;
+  const ct = String(contentType || '').toLowerCase();
+  if (ct.includes('json')) {
+    try {
+      const parsed = JSON.parse(bodyBuf.toString('utf8'));
+      return parsed?.authResult?.hasValidAuth === true;
+    } catch {
+      return false;
+    }
+  }
+  if (ct.includes('proto')) {
+    let payload = bodyBuf;
+    // Handle Connect streaming frame envelope (1 byte flags + 4 byte BE length) if present
+    if (ct.includes('connect+proto') && bodyBuf.length >= 5) {
+      const flags = bodyBuf[0];
+      const frameLen = bodyBuf.readUInt32BE(1);
+      if ((flags & 0x01) === 0 && 5 + frameLen <= bodyBuf.length) {
+        payload = bodyBuf.subarray(5, 5 + frameLen);
+      }
+    }
+    let pos = 0;
+    while (pos < payload.length) {
+      const tag = readProtoVarint(payload, pos);
+      if (!tag) break;
+      pos = tag.nextOffset;
+      const fieldNum = tag.value >>> 3;
+      const wireType = tag.value & 7;
+      if (fieldNum === 1 && wireType === 2) {
+        const subLen = readProtoVarint(payload, pos);
+        if (!subLen) break;
+        const subStart = subLen.nextOffset;
+        const subEnd = subStart + subLen.value;
+        if (subEnd > payload.length) break;
+        let inner = subStart;
+        while (inner < subEnd) {
+          const iTag = readProtoVarint(payload, inner);
+          if (!iTag) break;
+          inner = iTag.nextOffset;
+          const iField = iTag.value >>> 3;
+          const iWire = iTag.value & 7;
+          if (iField === 1 && iWire === 0) {
+            const val = readProtoVarint(payload, inner);
+            return Boolean(val && val.value === 1);
+          }
+          const nextInner = skipProtoField(payload, inner, iWire);
+          if (nextInner < 0 || nextInner > subEnd) break;
+          inner = nextInner;
+        }
+        return false;
+      }
+      const nextPos = skipProtoField(payload, pos, wireType);
+      if (nextPos < 0) break;
+      pos = nextPos;
+    }
+    return false;
+  }
+  return true;
+}
+
+function readRawBodyLimited(req, maxBytes = 64 * 1024) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let total = 0;
+    req.on('data', (chunk) => {
+      total += chunk.length;
+      if (total > maxBytes) {
+        reject(new Error('Request body too large'));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks)));
+    req.on('error', reject);
+  });
+}
+
+function forwardBufferedRequestToHub(hubPort, rawUrl, method, headers, bodyBuf, timeoutMs = 15000) {
+  return new Promise((resolve, reject) => {
+    const outHeaders = Object.assign({}, headers, {
+      'accept-encoding': 'identity',
+      'content-length': String(bodyBuf.length),
+    });
+    delete outHeaders['transfer-encoding'];
+    const upReq = http.request(
+      {
+        hostname: '127.0.0.1',
+        port: hubPort,
+        path: rawUrl,
+        method,
+        headers: outHeaders,
+      },
+      (upRes) => {
+        const chunks = [];
+        upRes.on('data', (c) => chunks.push(c));
+        upRes.on('end', () => {
+          resolve({
+            statusCode: upRes.statusCode || 502,
+            headers: upRes.headers,
+            body: Buffer.concat(chunks),
+          });
+        });
+        upRes.on('error', reject);
+      }
+    );
+    upReq.setTimeout(timeoutMs, () => upReq.destroy(new Error('Local hub auth check timeout')));
+    upReq.on('error', reject);
+    if (bodyBuf.length) upReq.write(bodyBuf);
+    upReq.end();
+  });
+}
+
 function injectCompanionAssetsIntoHtml(html, bootstrapToken = null) {
   if (typeof html !== 'string' || !html) return html;
   const authBootSnippet = bootstrapToken
-    ? `<script>(function(){try{var t=${JSON.stringify(bootstrapToken)};var h=location.hash||'';if(!/(?:^|[#&])t=/.test(h)){history.replaceState(null,'',location.pathname+location.search+'#t='+encodeURIComponent(t));}}catch(e){}})();</script>`
+    ? `<script>(function(){try{var t=${JSON.stringify(bootstrapToken)};var raw=(location.hash||'').replace(/^#/,'');var parts=raw?raw.split('&').filter(function(p){return p&&!/^t=/.test(p);}):[];parts.push('t='+encodeURIComponent(t));history.replaceState(null,'',location.pathname+location.search+'#'+parts.join('&'));}catch(e){}})();</script>`
     : '';
   const headInjection = [
     authBootSnippet,
@@ -1001,6 +1153,7 @@ function createCompanionGatewayServer(options = {}) {
   const resolveHubFn = typeof options.resolveHub === 'function' ? options.resolveHub : null;
   const restartLocalLsOverride = typeof options.restartLocalLs === 'function' ? options.restartLocalLs : null;
   const oauthTokenPathOverride = options.oauthTokenPath || null;
+  const authRetryDelaysMs = Array.isArray(options.authRetryDelaysMs) ? options.authRetryDelaysMs : [600, 1200];
   const resourceLoader = createHakimiAsarResourceLoader({
     hakimiAsarPath: options.hakimiAsarPath,
     asarCacheDir: options.asarCacheDir,
@@ -1188,14 +1341,36 @@ function createCompanionGatewayServer(options = {}) {
     return { ok: true, detail: out };
   }
 
+  function readTrackedLocalLsPid() {
+    if (!isLocal) return 0;
+    try {
+      const p = path.join(localRuntimeDir, 'state', 'ls.pid.json');
+      if (!fs.existsSync(p)) return 0;
+      const d = JSON.parse(fs.readFileSync(p, 'utf8'));
+      return Number(d?.pid || 0);
+    } catch {
+      return 0;
+    }
+  }
+
+  function hasLocalOauthTokenFile() {
+    try {
+      const p = getOauthTokenPath();
+      return fs.existsSync(p) && fs.statSync(p).size > 0;
+    } catch {
+      return false;
+    }
+  }
+
   async function getActiveHub(force = false) {
     const now = Date.now();
     if (!force && cachedHub && now - cachedHubAt < HUB_CACHE_TTL_MS) {
       return cachedHub;
     }
+    const preferredPid = readTrackedLocalLsPid();
     const found = resolveHubFn
       ? await resolveHubFn()
-      : await discoverLiveHub({ daemonDir: options.daemonDir, appDataDir: options.appDataDir });
+      : await discoverLiveHub({ daemonDir: options.daemonDir, appDataDir: options.appDataDir, preferredPid });
     cachedHub = found || null;
     cachedHubAt = now;
     return cachedHub;
@@ -1924,6 +2099,55 @@ function createCompanionGatewayServer(options = {}) {
       );
     }
 
+    // Transient proxy EOF guard: in local mode when a saved OAuth token file is present,
+    // retry a failed/invalid GetAuthStatus RPC up to 2 times so a single stale keep-alive
+    // connection drop never falsely traps the WebView on the Antigravity sign-in page.
+    if (
+      isLocal &&
+      req.method === 'POST' &&
+      pathname === '/exa.language_server_pb.LanguageServerService/GetAuthStatus' &&
+      hasLocalOauthTokenFile()
+    ) {
+      let reqBodyBuf;
+      try {
+        reqBodyBuf = await readRawBodyLimited(req, 64 * 1024);
+      } catch (err) {
+        return sendJson(res, 400, { ok: false, error: err?.message || 'Invalid GetAuthStatus request' });
+      }
+      let lastRes = null;
+      let lastErr = null;
+      const maxAttempts = 1 + authRetryDelaysMs.length;
+      for (let attempt = 0; attempt < maxAttempts; attempt++) {
+        if (attempt > 0) {
+          const delayMs = Math.max(0, Number(authRetryDelaysMs[attempt - 1] || 0));
+          if (delayMs > 0) await new Promise((r) => setTimeout(r, delayMs));
+        }
+        try {
+          const up = await forwardBufferedRequestToHub(hub.httpPort, rawUrl, req.method, proxyHeaders, reqBodyBuf);
+          lastRes = up;
+          lastErr = null;
+          if (isGetAuthStatusValid(up.statusCode, up.headers['content-type'], up.body)) {
+            break;
+          }
+        } catch (err) {
+          lastErr = err;
+        }
+      }
+      if (lastRes) {
+        const outHeaders = Object.assign({}, lastRes.headers);
+        delete outHeaders['transfer-encoding'];
+        delete outHeaders['content-encoding'];
+        outHeaders['content-length'] = String(lastRes.body.length);
+        res.writeHead(lastRes.statusCode || 502, outHeaders);
+        res.end(lastRes.body);
+      } else {
+        cachedHub = null;
+        cachedHubAt = 0;
+        sendJson(res, 502, { ok: false, error: `Upstream hub unreachable: ${lastErr?.message || 'unknown'}` });
+      }
+      return;
+    }
+
     const upstreamReq = http.request(
       {
         hostname: '127.0.0.1',
@@ -2164,6 +2388,7 @@ module.exports = {
   buildCompanionBridgeScript,
   buildCompanionMobileCss,
   injectCompanionAssetsIntoHtml,
+  isGetAuthStatusValid,
   extractAssistantModelFamilies,
   selectAssistantModel,
   summarizeAssistTrajectory,

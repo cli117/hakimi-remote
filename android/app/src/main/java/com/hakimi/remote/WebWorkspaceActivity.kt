@@ -14,6 +14,7 @@ import android.webkit.JavascriptInterface
 import android.webkit.PermissionRequest
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
@@ -42,10 +43,16 @@ class WebWorkspaceActivity : AppCompatActivity() {
     private lateinit var webView: WebView
     private lateinit var store: ConfigStore
     private var localPort: Int = 0
+    private var desiredCascadeId: String = ""
     private var hideStatusBar: Boolean = true
     private var isDisconnectingByUser: Boolean = false
     private var autoReconnectPending: Boolean = false
     private var sawConnectingForReconnect: Boolean = false
+    private var initialLoadDeferred: Boolean = false
+    private var hasCompletedCleanLoad: Boolean = false
+    private var isLoadInFlight: Boolean = false
+    private var hadMainLoadError: Boolean = false
+    private var subresourceRetryCount: Int = 0
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
     private var pendingWebPermissionRequest: PermissionRequest? = null
 
@@ -125,13 +132,21 @@ class WebWorkspaceActivity : AppCompatActivity() {
         }
         configureWebView()
         applyZoomPreset(store.load().zoomPreset, reload = false)
-        val initialCascadeId = intent.getStringExtra(EXTRA_CASCADE_ID)?.trim().orEmpty()
-        val initialUrl = if (initialCascadeId.isNotEmpty()) {
-            "http://127.0.0.1:$localPort/c/$initialCascadeId"
+        desiredCascadeId = intent.getStringExtra(EXTRA_CASCADE_ID)?.trim().orEmpty()
+        val snap = SshTunnelService.snapshot
+        if (snap.phase == TunnelPhase.CONNECTED && snap.localPort > 0) {
+            localPort = snap.localPort
+            initialLoadDeferred = false
+            loadWorkspaceUrl(localPort, desiredCascadeId)
         } else {
-            "http://127.0.0.1:$localPort/"
+            // Defer initial load until SshTunnelService finishes syncing/connecting so WebView
+            // never starts downloading the 14MB /main.js from a gateway that is about to restart.
+            initialLoadDeferred = true
+            if (snap.phase == TunnelPhase.CONNECTING) {
+                autoReconnectPending = true
+                sawConnectingForReconnect = true
+            }
         }
-        webView.loadUrl(initialUrl)
 
         val fab = findViewById<TextView>(R.id.fabMenu)
         var dY = 0f
@@ -177,15 +192,53 @@ class WebWorkspaceActivity : AppCompatActivity() {
         setIntent(intent)
         val newPort = intent.getIntExtra(EXTRA_PORT, SshTunnelService.snapshot.localPort)
         val cascadeId = intent.getStringExtra(EXTRA_CASCADE_ID)?.trim().orEmpty()
-        if (newPort > 0 && (newPort != localPort || cascadeId.isNotEmpty())) {
-            localPort = newPort
-            val targetUrl = if (cascadeId.isNotEmpty()) {
-                "http://127.0.0.1:$localPort/c/$cascadeId"
-            } else {
-                "http://127.0.0.1:$localPort/"
-            }
-            webView.loadUrl(targetUrl)
+        if (cascadeId.isNotEmpty()) {
+            desiredCascadeId = cascadeId
         }
+        if (newPort <= 0) return
+        val snap = SshTunnelService.snapshot
+        if (snap.phase != TunnelPhase.CONNECTED) {
+            localPort = newPort
+            initialLoadDeferred = true
+            return
+        }
+        if (newPort == localPort && cascadeId.isNotEmpty() && hasCompletedCleanLoad && !initialLoadDeferred && !autoReconnectPending) {
+            // Instant (<50ms) client-side SPA switch without cold-reloading the 14MB main bundle.
+            val spaJs = WorkspaceNavPolicy.buildSpaNavigateJs(cascadeId)
+            webView.evaluateJavascript(spaJs) { result ->
+                if (result != "\"spa\"") {
+                    loadWorkspaceUrl(localPort, cascadeId)
+                }
+            }
+            return
+        }
+        if (newPort != localPort || cascadeId.isNotEmpty() || !hasCompletedCleanLoad) {
+            localPort = newPort
+            loadWorkspaceUrl(localPort, cascadeId)
+        }
+    }
+
+    private fun loadWorkspaceUrl(port: Int, cascadeId: String) {
+        if (port <= 0) return
+        localPort = port
+        initialLoadDeferred = false
+        hadMainLoadError = false
+        isLoadInFlight = true
+        webView.loadUrl(WorkspaceNavPolicy.buildTargetUrl(port, cascadeId))
+    }
+
+    private fun reloadWorkspaceClean() {
+        val cur = webView.url?.trim().orEmpty()
+        val prefix = "http://127.0.0.1:$localPort/"
+        val cleanUrl = if (cur.startsWith(prefix)) {
+            WorkspaceNavPolicy.stripUrlHash(cur)
+        } else {
+            WorkspaceNavPolicy.buildTargetUrl(localPort, desiredCascadeId)
+        }
+        hadMainLoadError = false
+        isLoadInFlight = true
+        subresourceRetryCount = 0
+        webView.loadUrl(cleanUrl)
     }
 
     override fun onStart() {
@@ -235,8 +288,48 @@ class WebWorkspaceActivity : AppCompatActivity() {
         }
 
         webView.webViewClient = object : WebViewClient() {
+            override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
+                super.onPageStarted(view, url, favicon)
+                isLoadInFlight = true
+                hadMainLoadError = false
+            }
+
+            override fun onReceivedError(
+                view: WebView?,
+                request: WebResourceRequest?,
+                error: WebResourceError?
+            ) {
+                super.onReceivedError(view, request, error)
+                val req = request ?: return
+                if (req.isForMainFrame) {
+                    hadMainLoadError = true
+                    hasCompletedCleanLoad = false
+                    isLoadInFlight = false
+                } else if (WorkspaceNavPolicy.isCriticalAssetPath(req.url?.path)) {
+                    hadMainLoadError = true
+                    hasCompletedCleanLoad = false
+                    if (!autoReconnectPending &&
+                        subresourceRetryCount < 1 &&
+                        SshTunnelService.snapshot.phase == TunnelPhase.CONNECTED
+                    ) {
+                        subresourceRetryCount++
+                        webView.postDelayed({
+                            if (!isFinishing && !isDestroyed && !hasCompletedCleanLoad && !autoReconnectPending) {
+                                reloadWorkspaceClean()
+                            }
+                        }, 800L)
+                    }
+                }
+            }
+
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
+                isLoadInFlight = false
+                val okOrigin = url?.startsWith("http://127.0.0.1:$localPort") == true
+                if (!hadMainLoadError && okOrigin) {
+                    hasCompletedCleanLoad = true
+                    subresourceRetryCount = 0
+                }
                 injectViewportForPreset(store.load().zoomPreset)
             }
 
@@ -345,7 +438,7 @@ class WebWorkspaceActivity : AppCompatActivity() {
         webView.setInitialScale(0)
         if (reload) {
             injectViewportForPreset(preset)
-            webView.reload()
+            reloadWorkspaceClean()
         }
     }
 
@@ -375,11 +468,19 @@ class WebWorkspaceActivity : AppCompatActivity() {
         val snap = SshTunnelService.snapshot
         when {
             snap.phase == TunnelPhase.CONNECTED && snap.localPort > 0 -> {
+                val wasReconnecting = autoReconnectPending
                 autoReconnectPending = false
                 sawConnectingForReconnect = false
-                if (snap.localPort != localPort) {
-                    localPort = snap.localPort
-                    webView.loadUrl("http://127.0.0.1:$localPort/")
+                if (WorkspaceNavPolicy.shouldLoadOnConnected(
+                        initialLoadDeferred = initialLoadDeferred,
+                        wasReconnecting = wasReconnecting,
+                        currentPort = localPort,
+                        newPort = snap.localPort,
+                        hasCompletedCleanLoad = hasCompletedCleanLoad,
+                        isLoadInFlight = isLoadInFlight
+                    )
+                ) {
+                    loadWorkspaceUrl(snap.localPort, desiredCascadeId)
                 }
             }
             snap.phase == TunnelPhase.CONNECTING -> {
@@ -418,13 +519,26 @@ class WebWorkspaceActivity : AppCompatActivity() {
             TunnelPhase.CONNECTED -> {
                 if (snap.localPort > 0) {
                     val wasReconnecting = autoReconnectPending
+                    val wasDeferred = initialLoadDeferred
                     autoReconnectPending = false
                     sawConnectingForReconnect = false
-                    if (snap.localPort != localPort) {
-                        localPort = snap.localPort
-                        webView.loadUrl("http://127.0.0.1:$localPort/")
-                        if (wasReconnecting) {
-                            Toast.makeText(this, "SSH 隧道已恢复连接", Toast.LENGTH_SHORT).show()
+                    if (WorkspaceNavPolicy.shouldLoadOnConnected(
+                            initialLoadDeferred = wasDeferred,
+                            wasReconnecting = wasReconnecting,
+                            currentPort = localPort,
+                            newPort = snap.localPort,
+                            hasCompletedCleanLoad = hasCompletedCleanLoad,
+                            isLoadInFlight = isLoadInFlight
+                        )
+                    ) {
+                        loadWorkspaceUrl(snap.localPort, desiredCascadeId)
+                        if (wasReconnecting && !wasDeferred) {
+                            val msg = if (snap.connectionMode == ConfigStore.MODE_LOCAL) {
+                                "本机引擎已恢复连接"
+                            } else {
+                                "SSH 隧道已恢复连接"
+                            }
+                            Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
                         }
                     }
                 }
@@ -503,7 +617,7 @@ class WebWorkspaceActivity : AppCompatActivity() {
                             Toast.LENGTH_SHORT
                         ).show()
                     }
-                    which == 2 -> webView.reload()
+                    which == 2 -> reloadWorkspaceClean()
                     isLocal && which == 3 -> restartLocalEngineAndReload()
                     which == 3 + offset -> AppUpdater.checkAndPrompt(this, silent = false)
                     which == 4 + offset -> openConfigPage(finishWorkspace = false)
@@ -528,7 +642,7 @@ class WebWorkspaceActivity : AppCompatActivity() {
                     if (isFinishing || isDestroyed) return@runOnUiThread
                     if (res.optBoolean("ok", false)) {
                         Toast.makeText(this, "本机引擎已重启，正在刷新…", Toast.LENGTH_SHORT).show()
-                        webView.reload()
+                        reloadWorkspaceClean()
                     } else {
                         Toast.makeText(this, "重启失败：${res.optString("error", "未知错误")}", Toast.LENGTH_LONG).show()
                     }
