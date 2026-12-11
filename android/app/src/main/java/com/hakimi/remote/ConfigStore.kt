@@ -17,6 +17,7 @@ data class TunnelConfig(
     val publicKeyOpenSsh: String = "",
     val passphrase: String = "",
     val zoomPreset: Int = 0,
+    val hideStatusBar: Boolean = true,
     val updateRepo: String = BuildConfig.DEFAULT_UPDATE_REPO
 )
 
@@ -37,6 +38,7 @@ class ConfigStore(context: Context) {
         publicKeyOpenSsh = prefs.getString("publicKeyOpenSsh", "") ?: "",
         passphrase = prefs.getString("passphrase", "") ?: "",
         zoomPreset = prefs.getInt("zoomPreset", 0),
+        hideStatusBar = prefs.getBoolean("hideStatusBar", true),
         updateRepo = prefs.getString("updateRepo", BuildConfig.DEFAULT_UPDATE_REPO)
             ?.trim()
             .takeUnless { it.isNullOrEmpty() }
@@ -58,6 +60,7 @@ class ConfigStore(context: Context) {
             .putString("publicKeyOpenSsh", cfg.publicKeyOpenSsh.trim())
             .putString("passphrase", cfg.passphrase)
             .putInt("zoomPreset", cfg.zoomPreset.coerceIn(0, 2))
+            .putBoolean("hideStatusBar", cfg.hideStatusBar)
             .putString("updateRepo", cfg.updateRepo.trim().ifEmpty { BuildConfig.DEFAULT_UPDATE_REPO })
             .apply()
     }
@@ -68,6 +71,10 @@ class ConfigStore(context: Context) {
 
     fun saveZoomPreset(preset: Int) {
         prefs.edit().putInt("zoomPreset", preset.coerceIn(0, 2)).apply()
+    }
+
+    fun saveHideStatusBar(hide: Boolean) {
+        prefs.edit().putBoolean("hideStatusBar", hide).apply()
     }
 
     fun importJson(rawJson: String): TunnelConfig {
@@ -86,6 +93,7 @@ class ConfigStore(context: Context) {
             privateKeyPem = if (obj.has("privateKeyPem")) obj.optString("privateKeyPem", cur.privateKeyPem) else cur.privateKeyPem,
             publicKeyOpenSsh = if (obj.has("publicKeyOpenSsh")) obj.optString("publicKeyOpenSsh", cur.publicKeyOpenSsh) else cur.publicKeyOpenSsh,
             passphrase = if (obj.has("passphrase")) obj.optString("passphrase", cur.passphrase) else cur.passphrase,
+            hideStatusBar = if (obj.has("hideStatusBar")) obj.optBoolean("hideStatusBar", cur.hideStatusBar) else cur.hideStatusBar,
             updateRepo = if (obj.has("updateRepo")) obj.optString("updateRepo", cur.updateRepo) else cur.updateRepo
         )
         save(updated)

@@ -3,9 +3,11 @@ package com.hakimi.remote
 import android.annotation.SuppressLint
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.view.MotionEvent
 import android.view.View
+import android.view.WindowManager
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
@@ -19,6 +21,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import kotlin.math.abs
@@ -29,9 +32,11 @@ class WebWorkspaceActivity : AppCompatActivity() {
         const val EXTRA_PORT = "extra_local_port"
     }
 
+    private lateinit var rootWorkspace: View
     private lateinit var webView: WebView
     private lateinit var store: ConfigStore
     private var localPort: Int = 0
+    private var hideStatusBar: Boolean = true
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
 
     private val filePickerLauncher = registerForActivityResult(
@@ -48,20 +53,34 @@ class WebWorkspaceActivity : AppCompatActivity() {
     @SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            window.attributes = window.attributes.apply {
+                layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+        }
         setContentView(R.layout.activity_web_workspace)
-        WindowInsetsControllerCompat(window, window.decorView).isAppearanceLightStatusBars = false
-        val rootWorkspace = findViewById<View>(R.id.rootWorkspace)
+
+        store = ConfigStore(this)
+        hideStatusBar = store.load().hideStatusBar
+        rootWorkspace = findViewById(R.id.rootWorkspace)
         ViewCompat.setOnApplyWindowInsetsListener(rootWorkspace) { v, insets ->
-            val bars = insets.getInsets(
+            val mask = if (hideStatusBar) {
+                WindowInsetsCompat.Type.navigationBars() or
+                    WindowInsetsCompat.Type.displayCutout() or
+                    WindowInsetsCompat.Type.ime()
+            } else {
                 WindowInsetsCompat.Type.systemBars() or
                     WindowInsetsCompat.Type.displayCutout() or
                     WindowInsetsCompat.Type.ime()
-            )
+            }
+            val bars = insets.getInsets(mask)
             v.setPadding(bars.left, bars.top, bars.right, bars.bottom)
             WindowInsetsCompat.CONSUMED
         }
+        applySystemBarMode(hideStatusBar)
 
-        store = ConfigStore(this)
         localPort = intent.getIntExtra(EXTRA_PORT, SshTunnelService.snapshot.localPort)
         if (localPort <= 0) {
             Toast.makeText(this, "SSH 隧道尚未就绪", Toast.LENGTH_SHORT).show()
@@ -225,16 +244,41 @@ class WebWorkspaceActivity : AppCompatActivity() {
         }
     }
 
+    private fun applySystemBarMode(hide: Boolean) {
+        hideStatusBar = hide
+        val controller = WindowInsetsControllerCompat(window, window.decorView)
+        controller.isAppearanceLightStatusBars = false
+        controller.systemBarsBehavior =
+            WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        if (hide) {
+            controller.hide(WindowInsetsCompat.Type.statusBars())
+        } else {
+            controller.show(WindowInsetsCompat.Type.statusBars())
+        }
+        ViewCompat.requestApplyInsets(rootWorkspace)
+    }
+
     override fun onResume() {
         super.onResume()
+        applySystemBarMode(store.load().hideStatusBar)
         AppUpdater.resumePendingInstallIfPermitted(this)
     }
 
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) {
+            applySystemBarMode(hideStatusBar)
+        }
+    }
+
     private fun showQuickMenu() {
-        val curPreset = store.load().zoomPreset
+        val curCfg = store.load()
+        val curPreset = curCfg.zoomPreset
+        val curHideBar = curCfg.hideStatusBar
         val presetLabels = arrayOf("自适应视图", "平板宽屏 (780px)", "桌面全景 (1180px)")
         val items = arrayOf(
             "切换视图（当前：${presetLabels[curPreset.coerceIn(0, 2)]}）",
+            "隐藏顶部状态栏（当前：${if (curHideBar) "已隐藏" else "显示中"}）",
             "刷新页面",
             "检查应用更新 (v${BuildConfig.VERSION_NAME})",
             "返回配置页（保持后台隧道）",
@@ -249,10 +293,20 @@ class WebWorkspaceActivity : AppCompatActivity() {
                         applyZoomPreset(next, reload = true)
                         Toast.makeText(this, "已切换为：${presetLabels[next]}", Toast.LENGTH_SHORT).show()
                     }
-                    1 -> webView.reload()
-                    2 -> AppUpdater.checkAndPrompt(this, silent = false)
-                    3 -> finish()
-                    4 -> {
+                    1 -> {
+                        val nextHide = !curHideBar
+                        store.saveHideStatusBar(nextHide)
+                        applySystemBarMode(nextHide)
+                        Toast.makeText(
+                            this,
+                            if (nextHide) "已隐藏顶部状态栏（顶部下拉可临时查看）" else "已恢复显示顶部状态栏",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                    2 -> webView.reload()
+                    3 -> AppUpdater.checkAndPrompt(this, silent = false)
+                    4 -> finish()
+                    5 -> {
                         SshTunnelService.stopTunnel(this)
                         finish()
                     }
