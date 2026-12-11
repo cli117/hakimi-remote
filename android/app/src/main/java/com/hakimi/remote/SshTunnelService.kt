@@ -56,6 +56,10 @@ class SshTunnelService : Service() {
         var snapshot: TunnelSnapshot = TunnelSnapshot()
             private set
 
+        @Volatile
+        var lastDisconnectWasManual: Boolean = false
+            private set
+
         private val listeners = CopyOnWriteArrayList<(TunnelSnapshot) -> Unit>()
         private val logRing = ArrayDeque<String>(60)
 
@@ -136,6 +140,7 @@ class SshTunnelService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
+                lastDisconnectWasManual = true
                 executor.execute {
                     disconnectInternal("已手动断开连接")
                     stopForeground(STOP_FOREGROUND_REMOVE)
@@ -143,6 +148,7 @@ class SshTunnelService : Service() {
                 }
             }
             ACTION_START -> {
+                lastDisconnectWasManual = false
                 promoteForeground("正在建立加密 SSH 隧道…")
                 executor.execute { connectFlow() }
             }
@@ -175,8 +181,17 @@ class SshTunnelService : Service() {
     }
 
     private fun buildNotification(contentText: String): Notification {
-        val openIntent = Intent(this, MainActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        val snap = snapshot
+        val openIntent = if (snap.phase == TunnelPhase.CONNECTED && snap.localPort > 0) {
+            Intent(this, WebWorkspaceActivity::class.java).apply {
+                putExtra(WebWorkspaceActivity.EXTRA_PORT, snap.localPort)
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
+            }
+        } else {
+            Intent(this, MainActivity::class.java).apply {
+                putExtra(MainActivity.EXTRA_PREFER_WORKSPACE, true)
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            }
         }
         val openPending = PendingIntent.getActivity(
             this, 0, openIntent,
@@ -358,7 +373,6 @@ class SshTunnelService : Service() {
                 "已连上网关 $hostLabel（等待目标 Mac 启动 哈基米.app）"
             }
 
-            updateNotification(statusMsg)
             publish(
                 phase = TunnelPhase.CONNECTED,
                 message = statusMsg,
@@ -367,6 +381,7 @@ class SshTunnelService : Service() {
                 lsVersion = lsVer,
                 logLine = "网关探活成功：$statusMsg (http://127.0.0.1:$localPort/)"
             )
+            updateNotification(statusMsg)
             startWatchdog()
         } catch (e: Throwable) {
             val errMsg = "连接失败：${e.message ?: e.javaClass.simpleName}"

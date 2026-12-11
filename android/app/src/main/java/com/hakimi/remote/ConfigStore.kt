@@ -19,7 +19,14 @@ data class TunnelConfig(
     val zoomPreset: Int = 0,
     val hideStatusBar: Boolean = true,
     val updateRepo: String = BuildConfig.DEFAULT_UPDATE_REPO
-)
+) {
+    fun isReadyForAutoConnect(): Boolean {
+        if (privateKeyPem.isBlank()) return false
+        if (targetHost.isBlank() || targetUser.isBlank()) return false
+        if (useJumpHost && (jumpHost.isBlank() || jumpUser.isBlank())) return false
+        return true
+    }
+}
 
 class ConfigStore(context: Context) {
     private val prefs = context.getSharedPreferences("hakimi_remote_cfg_v1", Context.MODE_PRIVATE)

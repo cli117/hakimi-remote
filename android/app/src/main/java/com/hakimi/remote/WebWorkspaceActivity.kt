@@ -37,7 +37,14 @@ class WebWorkspaceActivity : AppCompatActivity() {
     private lateinit var store: ConfigStore
     private var localPort: Int = 0
     private var hideStatusBar: Boolean = true
+    private var isDisconnectingByUser: Boolean = false
+    private var autoReconnectPending: Boolean = false
+    private var sawConnectingForReconnect: Boolean = false
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
+
+    private val tunnelListener: (TunnelSnapshot) -> Unit = { snap ->
+        runOnUiThread { handleTunnelSnapshot(snap) }
+    }
 
     private val filePickerLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -128,10 +135,31 @@ class WebWorkspaceActivity : AppCompatActivity() {
                 if (webView.canGoBack()) {
                     webView.goBack()
                 } else {
-                    finish()
+                    // Keep workspace alive in background so returning via launcher icon resumes seamlessly
+                    moveTaskToBack(true)
                 }
             }
         })
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        val newPort = intent.getIntExtra(EXTRA_PORT, SshTunnelService.snapshot.localPort)
+        if (newPort > 0 && newPort != localPort) {
+            localPort = newPort
+            webView.loadUrl("http://127.0.0.1:$localPort/")
+        }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        SshTunnelService.addListener(tunnelListener)
+    }
+
+    override fun onStop() {
+        SshTunnelService.removeListener(tunnelListener)
+        super.onStop()
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -262,6 +290,87 @@ class WebWorkspaceActivity : AppCompatActivity() {
         super.onResume()
         applySystemBarMode(store.load().hideStatusBar)
         AppUpdater.resumePendingInstallIfPermitted(this)
+        ensureTunnelAliveOnResume()
+    }
+
+    private fun ensureTunnelAliveOnResume() {
+        if (isDisconnectingByUser) return
+        val snap = SshTunnelService.snapshot
+        when {
+            snap.phase == TunnelPhase.CONNECTED && snap.localPort > 0 -> {
+                autoReconnectPending = false
+                sawConnectingForReconnect = false
+                if (snap.localPort != localPort) {
+                    localPort = snap.localPort
+                    webView.loadUrl("http://127.0.0.1:$localPort/")
+                }
+            }
+            snap.phase == TunnelPhase.CONNECTING -> {
+                autoReconnectPending = true
+                sawConnectingForReconnect = true
+            }
+            snap.phase == TunnelPhase.DISCONNECTED || snap.phase == TunnelPhase.ERROR -> {
+                if (!SshTunnelService.lastDisconnectWasManual && store.load().isReadyForAutoConnect()) {
+                    if (!autoReconnectPending) {
+                        autoReconnectPending = true
+                        sawConnectingForReconnect = false
+                        Toast.makeText(this, "SSH 隧道已断开，正在自动重连…", Toast.LENGTH_SHORT).show()
+                        SshTunnelService.startTunnel(this)
+                    }
+                } else {
+                    openConfigPage(finishWorkspace = true)
+                }
+            }
+        }
+    }
+
+    private fun handleTunnelSnapshot(snap: TunnelSnapshot) {
+        if (isDisconnectingByUser || isFinishing || isDestroyed) return
+        when (snap.phase) {
+            TunnelPhase.CONNECTING -> {
+                if (autoReconnectPending) {
+                    sawConnectingForReconnect = true
+                }
+            }
+            TunnelPhase.CONNECTED -> {
+                if (snap.localPort > 0) {
+                    val wasReconnecting = autoReconnectPending
+                    autoReconnectPending = false
+                    sawConnectingForReconnect = false
+                    if (snap.localPort != localPort) {
+                        localPort = snap.localPort
+                        webView.loadUrl("http://127.0.0.1:$localPort/")
+                        if (wasReconnecting) {
+                            Toast.makeText(this, "SSH 隧道已恢复连接", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                }
+            }
+            TunnelPhase.ERROR -> {
+                if (autoReconnectPending && sawConnectingForReconnect) {
+                    autoReconnectPending = false
+                    sawConnectingForReconnect = false
+                    Toast.makeText(this, snap.message, Toast.LENGTH_LONG).show()
+                    openConfigPage(finishWorkspace = true)
+                }
+            }
+            TunnelPhase.DISCONNECTED -> {
+                if (SshTunnelService.lastDisconnectWasManual) {
+                    openConfigPage(finishWorkspace = true)
+                }
+            }
+        }
+    }
+
+    private fun openConfigPage(finishWorkspace: Boolean) {
+        val intent = Intent(this, MainActivity::class.java).apply {
+            putExtra(MainActivity.EXTRA_STAY_ON_CONFIG, true)
+            addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+        }
+        startActivity(intent)
+        if (finishWorkspace) {
+            finish()
+        }
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -305,10 +414,11 @@ class WebWorkspaceActivity : AppCompatActivity() {
                     }
                     2 -> webView.reload()
                     3 -> AppUpdater.checkAndPrompt(this, silent = false)
-                    4 -> finish()
+                    4 -> openConfigPage(finishWorkspace = false)
                     5 -> {
+                        isDisconnectingByUser = true
                         SshTunnelService.stopTunnel(this)
-                        finish()
+                        openConfigPage(finishWorkspace = true)
                     }
                 }
             }

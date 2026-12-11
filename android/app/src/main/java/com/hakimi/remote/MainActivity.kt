@@ -24,6 +24,11 @@ import com.google.android.material.materialswitch.MaterialSwitch
 
 class MainActivity : AppCompatActivity() {
 
+    companion object {
+        const val EXTRA_STAY_ON_CONFIG = "extra_stay_on_config"
+        const val EXTRA_PREFER_WORKSPACE = "extra_prefer_workspace"
+    }
+
     private lateinit var store: ConfigStore
     private lateinit var tvConnectionState: TextView
     private lateinit var tvLog: TextView
@@ -44,6 +49,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvUpdateBannerText: TextView
 
     private var autoOpenOnConnect = false
+    private var stayOnConfig = false
+    private var didAttemptColdReconnect = false
     private var availableRelease: ReleaseInfo? = null
 
     private val tunnelListener: (TunnelSnapshot) -> Unit = { snap ->
@@ -119,6 +126,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         btnConnect.setOnClickListener {
+            stayOnConfig = false
             val curSnap = SshTunnelService.snapshot
             if (curSnap.phase == TunnelPhase.CONNECTED && curSnap.localPort > 0) {
                 openWorkspace(curSnap.localPort)
@@ -131,17 +139,63 @@ class MainActivity : AppCompatActivity() {
         }
 
         btnDisconnect.setOnClickListener {
+            stayOnConfig = true
             autoOpenOnConnect = false
             SshTunnelService.stopTunnel(this)
         }
 
-        populateForm(store.load())
+        stayOnConfig = intent.getBooleanExtra(EXTRA_STAY_ON_CONFIG, false)
+        val initialCfg = store.load()
+        populateForm(initialCfg)
         runSilentStartupUpdateCheck()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        when {
+            intent.getBooleanExtra(EXTRA_STAY_ON_CONFIG, false) -> {
+                stayOnConfig = true
+                autoOpenOnConnect = false
+            }
+            intent.getBooleanExtra(EXTRA_PREFER_WORKSPACE, false) -> {
+                stayOnConfig = false
+            }
+            intent.action == Intent.ACTION_MAIN -> {
+                // Re-tapping launcher icon while already connected should resume workspace
+                if (SshTunnelService.snapshot.phase == TunnelPhase.CONNECTED) {
+                    stayOnConfig = false
+                }
+            }
+        }
     }
 
     override fun onResume() {
         super.onResume()
         AppUpdater.resumePendingInstallIfPermitted(this)
+        val allowCold = !didAttemptColdReconnect
+        didAttemptColdReconnect = true
+        maybeAutoResumeOrConnect(store.load(), allowColdReconnect = allowCold)
+    }
+
+    private fun maybeAutoResumeOrConnect(cfg: TunnelConfig, allowColdReconnect: Boolean) {
+        if (stayOnConfig) return
+        val snap = SshTunnelService.snapshot
+        when {
+            snap.phase == TunnelPhase.CONNECTED && snap.localPort > 0 -> {
+                openWorkspace(snap.localPort)
+            }
+            snap.phase == TunnelPhase.CONNECTING -> {
+                autoOpenOnConnect = true
+            }
+            allowColdReconnect &&
+                snap.phase == TunnelPhase.DISCONNECTED &&
+                !SshTunnelService.lastDisconnectWasManual &&
+                cfg.isReadyForAutoConnect() -> {
+                autoOpenOnConnect = true
+                SshTunnelService.startTunnel(this)
+            }
+        }
     }
 
     private fun runSilentStartupUpdateCheck() {
@@ -384,8 +438,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun openWorkspace(localPort: Int) {
+        stayOnConfig = false
         val intent = Intent(this, WebWorkspaceActivity::class.java).apply {
             putExtra(WebWorkspaceActivity.EXTRA_PORT, localPort)
+            addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or Intent.FLAG_ACTIVITY_SINGLE_TOP)
         }
         startActivity(intent)
     }
