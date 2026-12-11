@@ -1,7 +1,9 @@
 package com.hakimi.remote
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -9,6 +11,7 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
 import android.webkit.JavascriptInterface
+import android.webkit.PermissionRequest
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
@@ -21,6 +24,7 @@ import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -42,9 +46,27 @@ class WebWorkspaceActivity : AppCompatActivity() {
     private var autoReconnectPending: Boolean = false
     private var sawConnectingForReconnect: Boolean = false
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
+    private var pendingWebPermissionRequest: PermissionRequest? = null
 
     private val tunnelListener: (TunnelSnapshot) -> Unit = { snap ->
         runOnUiThread { handleTunnelSnapshot(snap) }
+    }
+
+    private val audioPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        val req = pendingWebPermissionRequest
+        pendingWebPermissionRequest = null
+        if (req == null) return@registerForActivityResult
+        try {
+            if (granted) {
+                req.grant(arrayOf(PermissionRequest.RESOURCE_AUDIO_CAPTURE))
+            } else {
+                req.deny()
+                Toast.makeText(this, "未授予麦克风权限，无法录制语音", Toast.LENGTH_SHORT).show()
+            }
+        } catch (_: Throwable) {
+        }
     }
 
     private val filePickerLauncher = registerForActivityResult(
@@ -223,6 +245,39 @@ class WebWorkspaceActivity : AppCompatActivity() {
         }
 
         webView.webChromeClient = object : WebChromeClient() {
+            override fun onPermissionRequest(request: PermissionRequest?) {
+                if (request == null) return
+                runOnUiThread {
+                    val host = request.origin?.host?.lowercase().orEmpty()
+                    val isLoopback = host == "127.0.0.1" || host == "localhost"
+                    val wantsAudio = request.resources?.contains(PermissionRequest.RESOURCE_AUDIO_CAPTURE) == true
+                    if (!isLoopback || !wantsAudio) {
+                        request.deny()
+                        return@runOnUiThread
+                    }
+                    val hasRecordAudio = ContextCompat.checkSelfPermission(
+                        this@WebWorkspaceActivity,
+                        Manifest.permission.RECORD_AUDIO
+                    ) == PackageManager.PERMISSION_GRANTED
+                    if (hasRecordAudio) {
+                        request.grant(arrayOf(PermissionRequest.RESOURCE_AUDIO_CAPTURE))
+                    } else {
+                        try {
+                            pendingWebPermissionRequest?.deny()
+                        } catch (_: Throwable) {
+                        }
+                        pendingWebPermissionRequest = request
+                        audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                    }
+                }
+            }
+
+            override fun onPermissionRequestCanceled(request: PermissionRequest?) {
+                if (request != null && pendingWebPermissionRequest === request) {
+                    pendingWebPermissionRequest = null
+                }
+            }
+
             override fun onShowFileChooser(
                 webView: WebView?,
                 callback: ValueCallback<Array<Uri>>?,
@@ -475,6 +530,11 @@ class WebWorkspaceActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        try {
+            pendingWebPermissionRequest?.deny()
+        } catch (_: Throwable) {
+        }
+        pendingWebPermissionRequest = null
         webView.destroy()
         super.onDestroy()
     }
