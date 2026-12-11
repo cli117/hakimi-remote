@@ -59,6 +59,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var swAssistWakeWord: MaterialSwitch
     private lateinit var layoutWakeWordScreenOnly: View
     private lateinit var swAssistWakeWordScreenOnly: MaterialSwitch
+    private lateinit var tvWakeWordSensitivityValue: TextView
+    private lateinit var tvWakeWordCalibrateStatus: TextView
     private lateinit var tvAutoFlClashSub: TextView
     private lateinit var swAutoStartFlClash: MaterialSwitch
     private lateinit var btnConnect: MaterialButton
@@ -140,6 +142,8 @@ class MainActivity : AppCompatActivity() {
         swAssistWakeWord = findViewById(R.id.swAssistWakeWord)
         layoutWakeWordScreenOnly = findViewById(R.id.layoutWakeWordScreenOnly)
         swAssistWakeWordScreenOnly = findViewById(R.id.swAssistWakeWordScreenOnly)
+        tvWakeWordSensitivityValue = findViewById(R.id.tvWakeWordSensitivityValue)
+        tvWakeWordCalibrateStatus = findViewById(R.id.tvWakeWordCalibrateStatus)
         tvAutoFlClashSub = findViewById(R.id.tvAutoFlClashSub)
         swAutoStartFlClash = findViewById(R.id.swAutoStartFlClash)
         btnConnect = findViewById(R.id.btnConnect)
@@ -246,6 +250,14 @@ class MainActivity : AppCompatActivity() {
             store.saveAssistPrefs(wakeWordScreenOnly = checked)
             WakeWordManager.syncState(this, allowFgsStart = true)
             refreshWakeWordUi()
+        }
+        findViewById<View>(R.id.rowWakeWordSensitivity).setOnClickListener {
+            showWakeWordSensitivityDialog()
+        }
+        findViewById<View>(R.id.rowWakeWordCalibrate).setOnClickListener {
+            WakeWordCalibrator.showCalibrationDialog(this) {
+                refreshWakeWordUi()
+            }
         }
         swAutoStartFlClash.setOnCheckedChangeListener { buttonView, checked ->
             if (!buttonView.isPressed) return@setOnCheckedChangeListener
@@ -590,6 +602,16 @@ class MainActivity : AppCompatActivity() {
         swAssistWakeWord.isChecked = active
         swAssistWakeWordScreenOnly.isChecked = cfg.assistWakeWordScreenOnly
         layoutWakeWordScreenOnly.visibility = if (active) View.VISIBLE else View.GONE
+        val preset = WakeWordAudioProcessor.presetForLevel(cfg.assistWakeWordSensitivity)
+        tvWakeWordSensitivityValue.text = "${preset.label} ›"
+        val customCount = cfg.assistCustomWakePhonemes.size
+        if (customCount > 0) {
+            tvWakeWordCalibrateStatus.text = "已校准 $customCount 条 ›"
+            tvWakeWordCalibrateStatus.setTextColor(ContextCompat.getColor(this, R.color.apple_green))
+        } else {
+            tvWakeWordCalibrateStatus.text = "未校准 ›"
+            tvWakeWordCalibrateStatus.setTextColor(ContextCompat.getColor(this, R.color.apple_blue))
+        }
         if (active) {
             WakeWordManager.syncState(this, allowFgsStart = true)
             val err = WakeWordManager.lastError
@@ -601,6 +623,33 @@ class MainActivity : AppCompatActivity() {
         } else {
             tvWakeWordSub.text = "纯本地离线检测，重启后自动生效"
         }
+    }
+
+    private fun showWakeWordSensitivityDialog() {
+        val cfg = store.load()
+        val presets = arrayOf(
+            WakeWordAudioProcessor.presetForLevel(WakeWordAudioProcessor.SENSITIVITY_LOW),
+            WakeWordAudioProcessor.presetForLevel(WakeWordAudioProcessor.SENSITIVITY_STANDARD),
+            WakeWordAudioProcessor.presetForLevel(WakeWordAudioProcessor.SENSITIVITY_HIGH)
+        )
+        val labels = arrayOf(
+            "低（防误触）· 嘈杂环境推荐",
+            "标准（推荐）· 均衡准确与远场灵敏度",
+            "高（远场）· 1.5~2 米或小声唤醒更灵敏"
+        )
+        val currentIdx = presets.indexOfFirst { it.level == cfg.assistWakeWordSensitivity }.coerceAtLeast(0)
+        AlertDialog.Builder(this)
+            .setTitle("「嘿 Gemini」唤醒灵敏度")
+            .setSingleChoiceItems(labels, currentIdx) { dialog, which ->
+                val chosen = presets[which]
+                store.saveAssistPrefs(wakeWordSensitivity = chosen.level)
+                WakeWordManager.reloadModelAndResume(this)
+                refreshWakeWordUi()
+                Toast.makeText(this, "已切换为「${chosen.label}」灵敏度并实时生效", Toast.LENGTH_SHORT).show()
+                dialog.dismiss()
+            }
+            .setNegativeButton("取消", null)
+            .show()
     }
 
     private fun refreshAutoFlClashUi() {

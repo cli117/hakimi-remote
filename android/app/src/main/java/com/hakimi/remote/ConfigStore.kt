@@ -27,6 +27,8 @@ data class TunnelConfig(
     val assistEdgeGestureEnabled: Boolean = false,
     val assistWakeWordEnabled: Boolean = false,
     val assistWakeWordScreenOnly: Boolean = true,
+    val assistWakeWordSensitivity: Int = WakeWordAudioProcessor.SENSITIVITY_STANDARD,
+    val assistCustomWakePhonemes: List<String> = emptyList(),
     val autoStartFlClash: Boolean = true,
     val assistModelId: String = "",
     val assistModelLabel: String = "",
@@ -83,6 +85,9 @@ class ConfigStore(context: Context) {
         assistEdgeGestureEnabled = prefs.getBoolean("assistEdgeGestureEnabled", false),
         assistWakeWordEnabled = prefs.getBoolean("assistWakeWordEnabled", false),
         assistWakeWordScreenOnly = prefs.getBoolean("assistWakeWordScreenOnly", true),
+        assistWakeWordSensitivity = prefs.getInt("assistWakeWordSensitivity", WakeWordAudioProcessor.SENSITIVITY_STANDARD)
+            .coerceIn(WakeWordAudioProcessor.SENSITIVITY_LOW, WakeWordAudioProcessor.SENSITIVITY_HIGH),
+        assistCustomWakePhonemes = decodeCustomPhonemes(prefs.getString("assistCustomWakePhonemes", "") ?: ""),
         autoStartFlClash = prefs.getBoolean("autoStartFlClash", true),
         assistModelId = prefs.getString("assistModelId", "") ?: "",
         assistModelLabel = prefs.getString("assistModelLabel", "") ?: "",
@@ -118,6 +123,14 @@ class ConfigStore(context: Context) {
             .putBoolean("assistEdgeGestureEnabled", cfg.assistEdgeGestureEnabled)
             .putBoolean("assistWakeWordEnabled", cfg.assistWakeWordEnabled)
             .putBoolean("assistWakeWordScreenOnly", cfg.assistWakeWordScreenOnly)
+            .putInt(
+                "assistWakeWordSensitivity",
+                cfg.assistWakeWordSensitivity.coerceIn(
+                    WakeWordAudioProcessor.SENSITIVITY_LOW,
+                    WakeWordAudioProcessor.SENSITIVITY_HIGH
+                )
+            )
+            .putString("assistCustomWakePhonemes", encodeCustomPhonemes(cfg.assistCustomWakePhonemes))
             .putBoolean("autoStartFlClash", cfg.autoStartFlClash)
             .putString("assistModelId", cfg.assistModelId.trim())
             .putString("assistModelLabel", cfg.assistModelLabel.trim())
@@ -149,6 +162,8 @@ class ConfigStore(context: Context) {
         edgeGestureEnabled: Boolean? = null,
         wakeWordEnabled: Boolean? = null,
         wakeWordScreenOnly: Boolean? = null,
+        wakeWordSensitivity: Int? = null,
+        customWakePhonemes: List<String>? = null,
         autoStartFlClash: Boolean? = null,
         modelId: String? = null,
         modelLabel: String? = null
@@ -160,10 +175,31 @@ class ConfigStore(context: Context) {
         if (edgeGestureEnabled != null) editor.putBoolean("assistEdgeGestureEnabled", edgeGestureEnabled)
         if (wakeWordEnabled != null) editor.putBoolean("assistWakeWordEnabled", wakeWordEnabled)
         if (wakeWordScreenOnly != null) editor.putBoolean("assistWakeWordScreenOnly", wakeWordScreenOnly)
+        if (wakeWordSensitivity != null) {
+            editor.putInt(
+                "assistWakeWordSensitivity",
+                wakeWordSensitivity.coerceIn(
+                    WakeWordAudioProcessor.SENSITIVITY_LOW,
+                    WakeWordAudioProcessor.SENSITIVITY_HIGH
+                )
+            )
+        }
+        if (customWakePhonemes != null) {
+            editor.putString("assistCustomWakePhonemes", encodeCustomPhonemes(customWakePhonemes))
+        }
         if (autoStartFlClash != null) editor.putBoolean("autoStartFlClash", autoStartFlClash)
         if (modelId != null) editor.putString("assistModelId", modelId.trim())
         if (modelLabel != null) editor.putString("assistModelLabel", modelLabel.trim())
         editor.apply()
+    }
+
+    private fun encodeCustomPhonemes(lines: List<String>): String {
+        return lines.map { it.trim() }.filter { it.isNotEmpty() }.distinct().joinToString("\n")
+    }
+
+    private fun decodeCustomPhonemes(raw: String): List<String> {
+        if (raw.isBlank()) return emptyList()
+        return raw.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.distinct().toList()
     }
 
     fun importJson(rawJson: String): TunnelConfig {

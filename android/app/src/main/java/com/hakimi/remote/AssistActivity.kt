@@ -41,6 +41,17 @@ class AssistActivity : AppCompatActivity() {
             AssistOverlayManager.notifySystemScreenshotReady(filePath)
             activeRef?.get()?.controller?.onSystemScreenshotArrived(filePath)
         }
+
+        fun reSummonIfShowing(fromWakeWord: Boolean): Boolean {
+            val act = activeRef?.get() ?: return false
+            if (act.isFinishing || act.isDestroyed) return false
+            act.runOnUiThread {
+                if (!act.isFinishing && !act.isDestroyed) {
+                    act.controller?.onReSummoned(triggerWakeWord = fromWakeWord)
+                }
+            }
+            return true
+        }
     }
 
     private var controller: AssistPanelController? = null

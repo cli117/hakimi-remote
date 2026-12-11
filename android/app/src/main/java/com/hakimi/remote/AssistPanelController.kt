@@ -193,7 +193,7 @@ class AssistPanelController(
                 elapsedMs in 450L..2500L && amp == 0 && isMicSilencedBySystem()
             ) {
                 silencedFallbackTriggered = true
-                cancelVoiceRecording()
+                cancelVoiceRecording(resumeWakeWord = false)
                 onFallbackToActivityForMic?.invoke()
                 return
             }
@@ -266,15 +266,25 @@ class AssistPanelController(
         if (destroyed.get() || dismissing.get()) return
         WakeWordManager.pauseForAssist()
         FlClashAutoStarter.ensureStartedAsync(appContext)
-        if (triggerWakeWord && !isRecording && !isRequestBusy &&
-            ContextCompat.checkSelfPermission(appContext, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        if (!triggerWakeWord) return
+        if (isRecording || micStartPending) return
+        if (ContextCompat.checkSelfPermission(appContext, Manifest.permission.RECORD_AUDIO) !=
+            PackageManager.PERMISSION_GRANTED
         ) {
-            mainHandler.postDelayed({
-                if (!destroyed.get() && !dismissing.get() && !isRecording && !isRequestBusy) {
-                    startVoiceRecording()
-                }
-            }, 90L)
+            return
         }
+        // Hands-free multi-turn follow-up & TTS barge-in: immediately interrupt ongoing speech or
+        // in-flight streaming while keeping `activeCascadeId` intact to preserve full context.
+        stopSpeaking()
+        if (isRequestBusy) {
+            cancelActiveTurn(updateHint = false)
+        }
+        updateCompactHint("正在聆听追问…")
+        mainHandler.postDelayed({
+            if (!destroyed.get() && !dismissing.get() && !isRecording && !micStartPending) {
+                startVoiceRecording()
+            }
+        }, 120L)
     }
 
     fun onConfigurationChanged() {
@@ -936,6 +946,8 @@ class AssistPanelController(
 
     private fun startVoiceRecording() {
         if (isRecording || micStartPending || destroyed.get() || dismissing.get()) return
+        // Always pause wake-word AudioRecord before opening MediaRecorder so there is zero mic contention
+        WakeWordManager.pauseForAssist()
         stopSpeaking()
         if (isOverlayDialogHost && !WakeWordService.isForegroundActive && !HakimiVoiceInteractionService.isBound()) {
             micStartPending = true
@@ -1024,7 +1036,7 @@ class AssistPanelController(
         }
     }
 
-    private fun cancelVoiceRecording() {
+    private fun cancelVoiceRecording(resumeWakeWord: Boolean = true) {
         micStartPending = false
         mainHandler.removeCallbacks(amplitudeTick)
         isRecording = false
@@ -1051,6 +1063,9 @@ class AssistPanelController(
         assistVolumeBar.visibility = View.GONE
         refreshActiveRim()
         updateCompactHint("问哈基米…")
+        if (resumeWakeWord && !destroyed.get() && !dismissing.get()) {
+            WakeWordManager.resumeForFollowUp(appContext)
+        }
     }
 
     private fun stopRecordingAndSend() {
@@ -1079,6 +1094,12 @@ class AssistPanelController(
         renderToggleIcons()
         assistVolumeBar.visibility = View.GONE
         refreshActiveRim()
+
+        // Immediately re-arm offline wake-word listening so the user can hands-free barge in
+        // ("嘿 Gemini") during thinking, streaming, or TTS playback to ask a follow-up question.
+        if (!destroyed.get() && !dismissing.get()) {
+            WakeWordManager.resumeForFollowUp(appContext)
+        }
 
         if (file == null || !file.isFile || file.length() < 400 || durationMs < 350L) {
             try {
@@ -1342,7 +1363,7 @@ class AssistPanelController(
         }
     }
 
-    private fun cancelActiveTurn() {
+    private fun cancelActiveTurn(updateHint: Boolean = true) {
         val cid = activeCascadeId
         val port = activePort
         pollGeneration++
@@ -1350,7 +1371,9 @@ class AssistPanelController(
         refreshActiveRim()
         btnAssistStop.visibility = View.GONE
         stopSpeaking()
-        updateCompactHint("已停止，可继续提问…")
+        if (updateHint) {
+            updateCompactHint("已停止，可继续提问…")
+        }
         if (cid.isNotBlank() && port > 0) {
             Thread {
                 try {
@@ -1512,7 +1535,7 @@ class AssistPanelController(
             }
         }
         blurListener = null
-        cancelVoiceRecording()
+        cancelVoiceRecording(resumeWakeWord = false)
         stopSpeaking()
         if (!promotedToWorkspace) {
             cleanupEphemeralCascadeAsync(activePort, activeCascadeId)

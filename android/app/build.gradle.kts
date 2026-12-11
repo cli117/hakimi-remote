@@ -98,11 +98,15 @@ val syncKwsModelAssets = tasks.register("syncKwsModelAssets") {
         outKwsDir.mkdirs()
 
         val requiredFiles = listOf(
-            "encoder-epoch-13-avg-2-chunk-16-left-64.int8.onnx",
-            "decoder-epoch-13-avg-2-chunk-16-left-64.onnx",
-            "joiner-epoch-13-avg-2-chunk-16-left-64.int8.onnx",
+            "encoder-epoch-13-avg-2-chunk-8-left-64.int8.onnx",
+            "decoder-epoch-13-avg-2-chunk-8-left-64.onnx",
+            "joiner-epoch-13-avg-2-chunk-8-left-64.int8.onnx",
             "tokens.txt"
         )
+        // Clean out older chunk-16 files if switching from a cached build directory
+        outKwsDir.listFiles()?.forEach { f ->
+            if (f.name.contains("chunk-16")) f.delete()
+        }
         val allPresent = requiredFiles.all { outKwsDir.resolve(it).isFile }
         if (!allPresent) {
             val extractTmp = layout.buildDirectory.dir("tmp/kws-extract").get().asFile
@@ -125,7 +129,7 @@ val syncKwsModelAssets = tasks.register("syncKwsModelAssets") {
             extractTmp.deleteRecursively()
         }
 
-        // Bilingual phoneme lexicon strictly tuned for "嘿 Gemini / Hey Gemini" (zero OK Gemini / zero false positives)
+        // Bilingual phoneme lexicon strictly tuned for "嘿 Gemini / Hey Gemini" across all Mandarin tones & accents
         val keywordsContent = listOf(
             "HH EY1 JH EH1 M AH0 N AY2 @嘿Gemini",
             "HH EY1 JH EH1 M AH0 N AY1 @嘿Gemini",
@@ -133,19 +137,33 @@ val syncKwsModelAssets = tasks.register("syncKwsModelAssets") {
             "HH EY1 JH EH1 M IY0 N AY1 @嘿Gemini",
             "HH EY1 JH EH1 M AH0 N IY0 @嘿Gemini",
             "HH EY1 JH EH1 M IH0 N IY0 @嘿Gemini",
+            "HH IY1 JH EH1 M AH0 N AY2 @嘿Gemini",
+            "HH IY1 JH EH1 M IY0 N AY1 @嘿Gemini",
+            "h ei JH EH1 M AH0 N AY2 @嘿Gemini",
+            "h ei JH EH1 M IY0 N AY1 @嘿Gemini",
+            "h ei JH EH1 M AH0 N IY0 @嘿Gemini",
             "h ēi JH EH1 M AH0 N AY2 @嘿Gemini",
             "h ēi JH EH1 M AH0 N AY1 @嘿Gemini",
             "h ēi JH EH1 M IH0 N AY2 @嘿Gemini",
             "h ēi JH EH1 M IY0 N AY1 @嘿Gemini",
             "h ēi JH EH1 M AH0 N IY0 @嘿Gemini",
             "h ēi JH EH1 M IH0 N IY0 @嘿Gemini",
+            "h éi JH EH1 M AH0 N AY2 @嘿Gemini",
+            "h éi JH EH1 M IY0 N AY1 @嘿Gemini",
+            "h éi JH EH1 M AH0 N IY0 @嘿Gemini",
+            "h ěi JH EH1 M AH0 N AY2 @嘿Gemini",
+            "h ěi JH EH1 M IY0 N AY1 @嘿Gemini",
             "h èi JH EH1 M AH0 N AY2 @嘿Gemini",
+            "h èi JH EH1 M AH0 N AY1 @嘿Gemini",
             "h èi JH EH1 M IY0 N AY1 @嘿Gemini",
             "h èi JH EH1 M AH0 N IY0 @嘿Gemini",
             "h ēi j ié m ǐ n ài @嘿Gemini",
+            "h éi j ié m ǐ n ài @嘿Gemini",
             "h èi j ié m ǐ n ài @嘿Gemini",
+            "h ei j ié m ǐ n ài @嘿Gemini",
             "h ēi j iě m ǐ n ài @嘿Gemini",
-            "h ēi j iā m ǐ n ài @嘿Gemini"
+            "h ēi j iā m ǐ n ài @嘿Gemini",
+            "h ēi j ié m ǐ n ǎi @嘿Gemini"
         ).joinToString("\n", postfix = "\n")
         outKwsDir.resolve("keywords.txt").writeText(keywordsContent, Charsets.UTF_8)
     }
@@ -179,8 +197,8 @@ val syncGatewayAssets = tasks.register("syncGatewayAssets") {
     }
 }
 
-val appVersionName = (project.findProperty("hakimiVersionName") as String?)?.trim().takeUnless { it.isNullOrEmpty() } ?: "1.3.2"
-val appVersionCode = (project.findProperty("hakimiVersionCode") as String?)?.trim()?.toIntOrNull() ?: 10302
+val appVersionName = (project.findProperty("hakimiVersionName") as String?)?.trim().takeUnless { it.isNullOrEmpty() } ?: "1.4.0"
+val appVersionCode = (project.findProperty("hakimiVersionCode") as String?)?.trim()?.toIntOrNull() ?: 10400
 val defaultUpdateRepo = (project.findProperty("hakimiUpdateRepo") as String?)?.trim().takeUnless { it.isNullOrEmpty() } ?: "cli117/hakimi-remote"
 
 val releaseKeystorePath = System.getenv("HAKIMI_KEYSTORE_PATH")?.trim().orEmpty()

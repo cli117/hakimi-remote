@@ -471,7 +471,7 @@
                         app:trackTint="@color/ios_switch_track" />
                 </LinearLayout>
 
-                <!-- Sub-row: Screen-on only wake-word power saving (visible when wake word enabled) -->
+                <!-- Sub-rows: Wake-word power saving, sensitivity & on-device voice calibration -->
                 <LinearLayout
                     android:id="@+id/layoutWakeWordScreenOnly"
                     android:layout_width="match_parent"
@@ -525,6 +525,110 @@
                             app:thumbTint="@android:color/white"
                             app:trackDecorationTint="@android:color/transparent"
                             app:trackTint="@color/ios_switch_track" />
+                    </LinearLayout>
+
+                    <View
+                        android:layout_width="match_parent"
+                        android:layout_height="0.5dp"
+                        android:layout_marginStart="60dp"
+                        android:background="@color/apple_separator" />
+
+                    <!-- Sub-row 2: Wake-word sensitivity level -->
+                    <LinearLayout
+                        android:id="@+id/rowWakeWordSensitivity"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:background="?attr/selectableItemBackground"
+                        android:clickable="true"
+                        android:focusable="true"
+                        android:gravity="center_vertical"
+                        android:minHeight="52dp"
+                        android:orientation="horizontal"
+                        android:paddingStart="60dp"
+                        android:paddingEnd="16dp"
+                        android:paddingVertical="8dp">
+
+                        <LinearLayout
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_marginEnd="10dp"
+                            android:layout_weight="1"
+                            android:orientation="vertical">
+
+                            <TextView
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:text="唤醒灵敏度"
+                                android:textColor="@color/apple_label"
+                                android:textSize="14.5sp" />
+
+                            <TextView
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:text="调节远场触发灵敏度与防误触平衡"
+                                android:textColor="@color/apple_label_secondary"
+                                android:textSize="11.5sp" />
+                        </LinearLayout>
+
+                        <TextView
+                            android:id="@+id/tvWakeWordSensitivityValue"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:text="标准（推荐） ›"
+                            android:textColor="@color/apple_label_secondary"
+                            android:textSize="13.5sp" />
+                    </LinearLayout>
+
+                    <View
+                        android:layout_width="match_parent"
+                        android:layout_height="0.5dp"
+                        android:layout_marginStart="60dp"
+                        android:background="@color/apple_separator" />
+
+                    <!-- Sub-row 3: On-device voice accent calibration wizard -->
+                    <LinearLayout
+                        android:id="@+id/rowWakeWordCalibrate"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:background="?attr/selectableItemBackground"
+                        android:clickable="true"
+                        android:focusable="true"
+                        android:gravity="center_vertical"
+                        android:minHeight="52dp"
+                        android:orientation="horizontal"
+                        android:paddingStart="60dp"
+                        android:paddingEnd="16dp"
+                        android:paddingVertical="8dp">
+
+                        <LinearLayout
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_marginEnd="10dp"
+                            android:layout_weight="1"
+                            android:orientation="vertical">
+
+                            <TextView
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:text="声纹口音校准"
+                                android:textColor="@color/apple_label"
+                                android:textSize="14.5sp" />
+
+                            <TextView
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:text="录 3 遍你的「嘿 Gemini」，离线适配口音与远场拾音"
+                                android:textColor="@color/apple_label_secondary"
+                                android:textSize="11.5sp" />
+                        </LinearLayout>
+
+                        <TextView
+                            android:id="@+id/tvWakeWordCalibrateStatus"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:text="未校准 ›"
+                            android:textColor="@color/apple_blue"
+                            android:textSize="13.5sp" />
                     </LinearLayout>
                 </LinearLayout>
 
