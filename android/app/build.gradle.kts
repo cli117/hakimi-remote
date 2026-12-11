@@ -6,10 +6,12 @@ plugins {
 }
 
 val gatewaySourceFile = rootProject.projectDir.resolve("../gateway/gateway.js").canonicalFile
+val localRuntimeSourceFile = rootProject.projectDir.resolve("../gateway/local-runtime.js").canonicalFile
 val generatedGatewayAssetsDir = layout.buildDirectory.dir("generated/hakimiAssets")
 
 val syncGatewayAssets = tasks.register("syncGatewayAssets") {
     inputs.file(gatewaySourceFile)
+    inputs.file(localRuntimeSourceFile)
     outputs.dir(generatedGatewayAssetsDir)
     doLast {
         if (!gatewaySourceFile.isFile) {
@@ -23,11 +25,20 @@ val syncGatewayAssets = tasks.register("syncGatewayAssets") {
             .digest(bytes)
             .joinToString("") { "%02x".format(it) }
         outDir.resolve("gateway.sha256").writeText("$sha256\n", Charsets.UTF_8)
+
+        if (localRuntimeSourceFile.isFile) {
+            val lrBytes = localRuntimeSourceFile.readBytes()
+            outDir.resolve("local-runtime.js").writeBytes(lrBytes)
+            val lrSha = MessageDigest.getInstance("SHA-256")
+                .digest(lrBytes)
+                .joinToString("") { "%02x".format(it) }
+            outDir.resolve("local-runtime.sha256").writeText("$lrSha\n", Charsets.UTF_8)
+        }
     }
 }
 
-val appVersionName = (project.findProperty("hakimiVersionName") as String?)?.trim().takeUnless { it.isNullOrEmpty() } ?: "1.0.2"
-val appVersionCode = (project.findProperty("hakimiVersionCode") as String?)?.trim()?.toIntOrNull() ?: 10002
+val appVersionName = (project.findProperty("hakimiVersionName") as String?)?.trim().takeUnless { it.isNullOrEmpty() } ?: "1.1.0"
+val appVersionCode = (project.findProperty("hakimiVersionCode") as String?)?.trim()?.toIntOrNull() ?: 10100
 val defaultUpdateRepo = (project.findProperty("hakimiUpdateRepo") as String?)?.trim().takeUnless { it.isNullOrEmpty() } ?: "cli117/hakimi-remote"
 
 val releaseKeystorePath = System.getenv("HAKIMI_KEYSTORE_PATH")?.trim().orEmpty()

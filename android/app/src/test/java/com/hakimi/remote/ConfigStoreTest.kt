@@ -38,4 +38,17 @@ class ConfigStoreTest {
         val readyJump = incompleteJump.copy(jumpUser = "jumpuser")
         assertTrue(readyJump.isReadyForAutoConnect())
     }
+
+    @Test
+    fun localModeIsReadyWithoutSshKeysWhenPortValid() {
+        val localReady = TunnelConfig(
+            connectionMode = ConfigStore.MODE_LOCAL,
+            localGatewayPort = 18081
+        )
+        assertTrue(localReady.isLocalMode())
+        assertTrue(localReady.isReadyForAutoConnect())
+
+        val invalidPort = localReady.copy(localGatewayPort = 0)
+        assertFalse(invalidPort.isReadyForAutoConnect())
+    }
 }

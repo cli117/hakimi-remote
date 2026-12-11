@@ -5,6 +5,8 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.ColorStateList
+import android.graphics.Color
 import android.os.Build
 import android.os.Bundle
 import android.view.View
@@ -30,9 +32,20 @@ class MainActivity : AppCompatActivity() {
     }
 
     private lateinit var store: ConfigStore
+    private lateinit var tvStatusSub: TextView
     private lateinit var tvConnectionState: TextView
     private lateinit var tvLog: TextView
     private lateinit var tvKeyStatus: TextView
+    private lateinit var btnModeLocal: MaterialButton
+    private lateinit var btnModeSsh: MaterialButton
+    private lateinit var cardLocalConfig: View
+    private lateinit var cardSshKey: View
+    private lateinit var cardSshConfig: View
+    private lateinit var tvTermuxPermStatus: TextView
+    private lateinit var btnGrantTermuxPerm: MaterialButton
+    private lateinit var etLocalPort: EditText
+    private lateinit var etLocalWorkspace: EditText
+    private lateinit var btnLocalUpdate: MaterialButton
     private lateinit var btnConnect: MaterialButton
     private lateinit var btnDisconnect: MaterialButton
     private lateinit var swUseJump: MaterialSwitch
@@ -48,6 +61,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var cardUpdateBanner: View
     private lateinit var tvUpdateBannerText: TextView
 
+    private var selectedMode: String = ConfigStore.MODE_SSH
     private var autoOpenOnConnect = false
     private var stayOnConfig = false
     private var didAttemptColdReconnect = false
@@ -73,9 +87,20 @@ class MainActivity : AppCompatActivity() {
         }
         store = ConfigStore(this)
 
+        tvStatusSub = findViewById(R.id.tvStatusSub)
         tvConnectionState = findViewById(R.id.tvConnectionState)
         tvLog = findViewById(R.id.tvLog)
         tvKeyStatus = findViewById(R.id.tvKeyStatus)
+        btnModeLocal = findViewById(R.id.btnModeLocal)
+        btnModeSsh = findViewById(R.id.btnModeSsh)
+        cardLocalConfig = findViewById(R.id.cardLocalConfig)
+        cardSshKey = findViewById(R.id.cardSshKey)
+        cardSshConfig = findViewById(R.id.cardSshConfig)
+        tvTermuxPermStatus = findViewById(R.id.tvTermuxPermStatus)
+        btnGrantTermuxPerm = findViewById(R.id.btnGrantTermuxPerm)
+        etLocalPort = findViewById(R.id.etLocalPort)
+        etLocalWorkspace = findViewById(R.id.etLocalWorkspace)
+        btnLocalUpdate = findViewById(R.id.btnLocalUpdate)
         btnConnect = findViewById(R.id.btnConnect)
         btnDisconnect = findViewById(R.id.btnDisconnect)
         swUseJump = findViewById(R.id.swUseJump)
@@ -90,8 +115,18 @@ class MainActivity : AppCompatActivity() {
         etGatewayPort = findViewById(R.id.etGatewayPort)
         cardUpdateBanner = findViewById(R.id.cardUpdateBanner)
         tvUpdateBannerText = findViewById(R.id.tvUpdateBannerText)
-        val tvStatusSub = findViewById<TextView>(R.id.tvStatusSub)
-        tvStatusSub.text = "v${BuildConfig.VERSION_NAME} · SSH 远程直连目标 Mac 哈基米.app"
+        tvStatusSub.text = "v${BuildConfig.VERSION_NAME} · 支持平板纯本地与 SSH 远程双模式"
+
+        btnModeLocal.setOnClickListener { switchModeUi(ConfigStore.MODE_LOCAL, persist = true) }
+        btnModeSsh.setOnClickListener { switchModeUi(ConfigStore.MODE_SSH, persist = true) }
+        btnGrantTermuxPerm.setOnClickListener {
+            ActivityCompat.requestPermissions(this, arrayOf(SshTunnelService.TERMUX_RUN_COMMAND_PERMISSION), 1002)
+        }
+        btnLocalUpdate.setOnClickListener { checkAndPromptLocalEngineUpdate() }
+        findViewById<MaterialButton>(R.id.btnSaveLocalConfig).setOnClickListener {
+            saveFormToStore()
+            Toast.makeText(this, "本机配置已保存", Toast.LENGTH_SHORT).show()
+        }
 
         AppUpdater.cleanupCachedApks(this)
 
@@ -128,12 +163,18 @@ class MainActivity : AppCompatActivity() {
         btnConnect.setOnClickListener {
             stayOnConfig = false
             val curSnap = SshTunnelService.snapshot
-            if (curSnap.phase == TunnelPhase.CONNECTED && curSnap.localPort > 0) {
+            if (curSnap.phase == TunnelPhase.CONNECTED &&
+                curSnap.connectionMode == selectedMode &&
+                curSnap.localPort > 0
+            ) {
                 openWorkspace(curSnap.localPort)
                 return@setOnClickListener
             }
             saveFormToStore()
             requestNotificationPermissionIfNeeded()
+            if (selectedMode == ConfigStore.MODE_LOCAL && !SshTunnelService.hasTermuxRunCommandPermission(this)) {
+                ActivityCompat.requestPermissions(this, arrayOf(SshTunnelService.TERMUX_RUN_COMMAND_PERMISSION), 1002)
+            }
             autoOpenOnConnect = true
             SshTunnelService.startTunnel(this)
         }
@@ -172,10 +213,22 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        refreshTermuxPermissionUi()
         AppUpdater.resumePendingInstallIfPermitted(this)
         val allowCold = !didAttemptColdReconnect
         didAttemptColdReconnect = true
         maybeAutoResumeOrConnect(store.load(), allowColdReconnect = allowCold)
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == 1002) {
+            refreshTermuxPermissionUi()
+        }
     }
 
     private fun maybeAutoResumeOrConnect(cfg: TunnelConfig, allowColdReconnect: Boolean) {
@@ -257,6 +310,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun populateForm(cfg: TunnelConfig) {
+        selectedMode = cfg.connectionMode
+        etLocalPort.setText(cfg.localGatewayPort.toString())
+        etLocalWorkspace.setText(cfg.localWorkspaceDir)
         swUseJump.isChecked = cfg.useJumpHost
         layoutJumpSection.visibility = if (cfg.useJumpHost) View.VISIBLE else View.GONE
         etJumpHost.setText(cfg.jumpHost)
@@ -268,6 +324,146 @@ class MainActivity : AppCompatActivity() {
         etGatewayPort.setText(cfg.remoteGatewayPort.toString())
         swAutoStartGw.isChecked = cfg.autoStartGateway
         refreshKeyStatus(cfg)
+        switchModeUi(selectedMode, persist = false)
+    }
+
+    private fun switchModeUi(mode: String, persist: Boolean) {
+        selectedMode = if (mode == ConfigStore.MODE_LOCAL) ConfigStore.MODE_LOCAL else ConfigStore.MODE_SSH
+        if (persist) {
+            store.saveConnectionMode(selectedMode)
+        }
+        val isLocal = selectedMode == ConfigStore.MODE_LOCAL
+        val activeBg = ColorStateList.valueOf(Color.parseColor("#2563EB"))
+        val inactiveBg = ColorStateList.valueOf(Color.parseColor("#0F172A"))
+        btnModeLocal.backgroundTintList = if (isLocal) activeBg else inactiveBg
+        btnModeLocal.setTextColor(Color.parseColor(if (isLocal) "#FFFFFF" else "#94A3B8"))
+        btnModeSsh.backgroundTintList = if (!isLocal) activeBg else inactiveBg
+        btnModeSsh.setTextColor(Color.parseColor(if (!isLocal) "#FFFFFF" else "#94A3B8"))
+
+        cardLocalConfig.visibility = if (isLocal) View.VISIBLE else View.GONE
+        cardSshKey.visibility = if (isLocal) View.GONE else View.VISIBLE
+        cardSshConfig.visibility = if (isLocal) View.GONE else View.VISIBLE
+        tvStatusSub.text = if (isLocal) {
+            "v${BuildConfig.VERSION_NAME} · 平板本机纯安卓运行（Termux ARM64 引擎）"
+        } else {
+            "v${BuildConfig.VERSION_NAME} · SSH 远程直连目标 Mac 哈基米.app"
+        }
+        refreshTermuxPermissionUi()
+        renderSnapshot(SshTunnelService.snapshot)
+    }
+
+    private fun refreshTermuxPermissionUi() {
+        if (!::tvTermuxPermStatus.isInitialized) return
+        val installed = SshTunnelService.isTermuxInstalled(this)
+        val granted = SshTunnelService.hasTermuxRunCommandPermission(this)
+        when {
+            !installed -> {
+                tvTermuxPermStatus.text = "Termux 状态：未检测到 com.termux"
+                tvTermuxPermStatus.setTextColor(Color.parseColor("#FCA5A5"))
+                btnGrantTermuxPerm.visibility = View.GONE
+            }
+            !granted -> {
+                tvTermuxPermStatus.text = "Termux 后台拉起权限：未授权（需授权以一键拉起本机引擎）"
+                tvTermuxPermStatus.setTextColor(Color.parseColor("#FCD34D"))
+                btnGrantTermuxPerm.visibility = View.VISIBLE
+            }
+            else -> {
+                tvTermuxPermStatus.text = "Termux 后台拉起权限：已就绪 ✓"
+                tvTermuxPermStatus.setTextColor(Color.parseColor("#6EE7B7"))
+                btnGrantTermuxPerm.visibility = View.GONE
+            }
+        }
+    }
+
+    private fun checkAndPromptLocalEngineUpdate() {
+        val port = etLocalPort.text.toString().toIntOrNull()?.coerceIn(1, 65535) ?: ConfigStore.DEFAULT_LOCAL_PORT
+        btnLocalUpdate.isEnabled = false
+        btnLocalUpdate.text = "正在检查双源更新…"
+        Thread {
+            try {
+                val res = SshTunnelService.postLocalGatewayApi(port, "upgrade-sync", "{}", 25_000)
+                runOnUiThread {
+                    btnLocalUpdate.isEnabled = true
+                    btnLocalUpdate.text = "检查/更新内核与哈基米"
+                    if (!res.optBoolean("ok", false)) {
+                        Toast.makeText(this, res.optString("error", "检查失败"), Toast.LENGTH_LONG).show()
+                        return@runOnUiThread
+                    }
+                    val hasUpdate = res.optBoolean("hasAnyUpdate", false)
+                    val off = res.optJSONObject("official")
+                    val hak = res.optJSONObject("hakimi")
+                    val offCur = off?.optString("installedVersion", "?") ?: "?"
+                    val offNew = off?.optString("latestVersion", offCur) ?: offCur
+                    val hakCur = hak?.optString("installedSha", "").orEmpty().take(7).ifEmpty { "local" }
+                    val hakNew = hak?.optString("latestSha", "").orEmpty().take(7).ifEmpty { hakCur }
+                    val detail = "官方引擎：$offCur → $offNew\n哈基米主仓：$hakCur → $hakNew"
+                    if (!hasUpdate) {
+                        AlertDialog.Builder(this)
+                            .setTitle("本机引擎已是最新")
+                            .setMessage("$detail\n\n官方反重力内核与哈基米主仓均已是最新版本。")
+                            .setPositiveButton("知道了", null)
+                            .show()
+                    } else {
+                        AlertDialog.Builder(this)
+                            .setTitle("发现本机内核 / 哈基米更新")
+                            .setMessage("$detail\n\n将自动拉取最新版官方 Linux ARM64 引擎与哈基米主仓、完成地区解锁并重启本机引擎。")
+                            .setPositiveButton("立即更新") { _, _ -> runLocalEngineUpgrade(port) }
+                            .setNegativeButton("稍后", null)
+                            .show()
+                    }
+                }
+            } catch (_: Throwable) {
+                runOnUiThread {
+                    btnLocalUpdate.isEnabled = true
+                    btnLocalUpdate.text = "检查/更新内核与哈基米"
+                    AlertDialog.Builder(this)
+                        .setTitle("本机网关未运行")
+                        .setMessage("当前 127.0.0.1:$port 尚未启动。是否通过 Termux 后台执行一次完整更新与启动？")
+                        .setPositiveButton("通过 Termux 更新") { _, _ ->
+                            val (ok, msg) = SshTunnelService.triggerTermuxLocalCommand(
+                                this,
+                                SshTunnelService.TERMUX_LOCAL_UPDATE_SCRIPT
+                            )
+                            Toast.makeText(
+                                this,
+                                if (ok) "已在 Termux 后台触发更新，请稍候点击启动本机引擎" else "触发失败：$msg",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }
+                        .setNegativeButton("取消", null)
+                        .show()
+                }
+            }
+        }.start()
+    }
+
+    private fun runLocalEngineUpgrade(port: Int) {
+        btnLocalUpdate.isEnabled = false
+        btnLocalUpdate.text = "正在下载并解锁…"
+        Toast.makeText(this, "正在更新本机官方引擎与哈基米，请保持联网…", Toast.LENGTH_LONG).show()
+        Thread {
+            try {
+                val res = SshTunnelService.postLocalGatewayApi(port, "upgrade-install", "{}", 300_000)
+                runOnUiThread {
+                    btnLocalUpdate.isEnabled = true
+                    btnLocalUpdate.text = "检查/更新内核与哈基米"
+                    if (res.optBoolean("ok", false)) {
+                        val inst = res.optJSONObject("installed")
+                        val v = inst?.optString("antigravityVersion", "") ?: ""
+                        val sha = inst?.optString("hakimiCommitShort", "") ?: ""
+                        Toast.makeText(this, "更新完成：官方 v$v + 哈基米 $sha", Toast.LENGTH_LONG).show()
+                    } else {
+                        Toast.makeText(this, "更新失败：${res.optString("error", "未知错误")}", Toast.LENGTH_LONG).show()
+                    }
+                }
+            } catch (e: Throwable) {
+                runOnUiThread {
+                    btnLocalUpdate.isEnabled = true
+                    btnLocalUpdate.text = "检查/更新内核与哈基米"
+                    Toast.makeText(this, "更新出错：${e.message}", Toast.LENGTH_LONG).show()
+                }
+            }
+        }.start()
     }
 
     private fun refreshKeyStatus(cfg: TunnelConfig) {
@@ -283,6 +479,11 @@ class MainActivity : AppCompatActivity() {
         val prev = store.load()
         val useJump = swUseJump.isChecked
         val updated = prev.copy(
+            connectionMode = selectedMode,
+            localGatewayPort = etLocalPort.text.toString().toIntOrNull()?.coerceIn(1, 65535)
+                ?: ConfigStore.DEFAULT_LOCAL_PORT,
+            localWorkspaceDir = etLocalWorkspace.text.toString().trim()
+                .ifEmpty { ConfigStore.DEFAULT_LOCAL_WORKSPACE },
             useJumpHost = useJump,
             jumpHost = etJumpHost.text.toString().trim(),
             jumpPort = etJumpPort.text.toString().toIntOrNull() ?: 22,
@@ -414,10 +615,15 @@ class MainActivity : AppCompatActivity() {
         }
         tvLog.text = if (snap.logs.isEmpty()) "等待连接…" else snap.logs.takeLast(8).joinToString("\n")
 
+        val isLocalSelected = selectedMode == ConfigStore.MODE_LOCAL
         when (snap.phase) {
             TunnelPhase.CONNECTED -> {
                 btnConnect.isEnabled = true
-                btnConnect.text = "进入 哈基米 工作区"
+                btnConnect.text = if (snap.connectionMode == selectedMode) {
+                    if (isLocalSelected) "进入 平板本机 哈基米" else "进入 远程 Mac 哈基米"
+                } else {
+                    if (isLocalSelected) "切换并启动 平板本机 哈基米" else "切换并连接 远程 Mac"
+                }
                 btnDisconnect.visibility = View.VISIBLE
                 if (autoOpenOnConnect && snap.localPort > 0) {
                     autoOpenOnConnect = false
@@ -426,12 +632,12 @@ class MainActivity : AppCompatActivity() {
             }
             TunnelPhase.CONNECTING -> {
                 btnConnect.isEnabled = false
-                btnConnect.text = "正在建立隧道…"
+                btnConnect.text = if (snap.connectionMode == ConfigStore.MODE_LOCAL) "正在启动本机引擎…" else "正在建立隧道…"
                 btnDisconnect.visibility = View.VISIBLE
             }
             else -> {
                 btnConnect.isEnabled = true
-                btnConnect.text = "连接并打开 哈基米"
+                btnConnect.text = if (isLocalSelected) "启动并打开 平板本机 哈基米" else "连接并打开 哈基米"
                 btnDisconnect.visibility = View.GONE
             }
         }

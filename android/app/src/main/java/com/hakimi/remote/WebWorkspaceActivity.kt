@@ -8,6 +8,7 @@ import android.os.Bundle
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
+import android.webkit.JavascriptInterface
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
@@ -162,8 +163,27 @@ class WebWorkspaceActivity : AppCompatActivity() {
         super.onStop()
     }
 
+    inner class HakimiAndroidBridge {
+        @JavascriptInterface
+        fun openExternalUrl(rawUrl: String?) {
+            val url = rawUrl?.trim().orEmpty()
+            if (!url.startsWith("https://")) return
+            runOnUiThread {
+                try {
+                    val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    startActivity(intent)
+                } catch (e: Throwable) {
+                    Toast.makeText(this@WebWorkspaceActivity, "无法打开浏览器：${e.message}", Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+    }
+
     @SuppressLint("SetJavaScriptEnabled")
     private fun configureWebView() {
+        webView.addJavascriptInterface(HakimiAndroidBridge(), "HakimiAndroid")
         webView.settings.apply {
             javaScriptEnabled = true
             domStorageEnabled = true
@@ -247,25 +267,14 @@ class WebWorkspaceActivity : AppCompatActivity() {
 
     private fun applyZoomPreset(preset: Int, reload: Boolean) {
         store.saveZoomPreset(preset)
-        val defaultUa = WebSettings.getDefaultUserAgent(this)
-        when (preset) {
-            1 -> {
-                // 平板宽屏 (780px 布局视口)
-                webView.settings.userAgentString = defaultUa.replace("Mobile", "")
-                webView.setInitialScale(0)
-            }
-            2 -> {
-                // 桌面全景 (1180px 布局视口)
-                webView.settings.userAgentString =
-                    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
-                webView.setInitialScale(0)
-            }
-            else -> {
-                // 自适应
-                webView.settings.userAgentString = defaultUa
-                webView.setInitialScale(0)
-            }
-        }
+        // Always use a Linux desktop Chrome UA so Antigravity web UI classifies the host as
+        // Web.Desktop (not Web.Mobile via Android / Macintosh+maxTouchPoints), unlocking desktop
+        // composer controls like the Turbo/Auto permissions preset selector even on 576dp tablets,
+        // while viewport width still drives responsive narrow/wide layout cleanly.
+        val desktopLinuxUa =
+            "Mozilla/5.0 (X11; Linux aarch64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+        webView.settings.userAgentString = desktopLinuxUa
+        webView.setInitialScale(0)
         if (reload) {
             injectViewportForPreset(preset)
             webView.reload()
@@ -310,11 +319,17 @@ class WebWorkspaceActivity : AppCompatActivity() {
                 sawConnectingForReconnect = true
             }
             snap.phase == TunnelPhase.DISCONNECTED || snap.phase == TunnelPhase.ERROR -> {
-                if (!SshTunnelService.lastDisconnectWasManual && store.load().isReadyForAutoConnect()) {
+                val cfg = store.load()
+                if (!SshTunnelService.lastDisconnectWasManual && cfg.isReadyForAutoConnect()) {
                     if (!autoReconnectPending) {
                         autoReconnectPending = true
                         sawConnectingForReconnect = false
-                        Toast.makeText(this, "SSH 隧道已断开，正在自动重连…", Toast.LENGTH_SHORT).show()
+                        val reconnectMsg = if (cfg.isLocalMode()) {
+                            "本机引擎连接已断开，正在自动恢复…"
+                        } else {
+                            "SSH 隧道已断开，正在自动重连…"
+                        }
+                        Toast.makeText(this, reconnectMsg, Toast.LENGTH_SHORT).show()
                         SshTunnelService.startTunnel(this)
                     }
                 } else {
@@ -382,27 +397,35 @@ class WebWorkspaceActivity : AppCompatActivity() {
 
     private fun showQuickMenu() {
         val curCfg = store.load()
+        val snap = SshTunnelService.snapshot
+        val isLocal = snap.connectionMode == ConfigStore.MODE_LOCAL
         val curPreset = curCfg.zoomPreset
         val curHideBar = curCfg.hideStatusBar
         val presetLabels = arrayOf("自适应视图", "平板宽屏 (780px)", "桌面全景 (1180px)")
-        val items = arrayOf(
+        val itemsList = mutableListOf(
             "切换视图（当前：${presetLabels[curPreset.coerceIn(0, 2)]}）",
             "隐藏顶部状态栏（当前：${if (curHideBar) "已隐藏" else "显示中"}）",
-            "刷新页面",
-            "检查应用更新 (v${BuildConfig.VERSION_NAME})",
-            "返回配置页（保持后台隧道）",
-            "断开 SSH 隧道并退出"
+            "刷新页面"
         )
+        if (isLocal) {
+            itemsList.add("重启平板本机引擎")
+        }
+        itemsList.add("检查应用更新 (v${BuildConfig.VERSION_NAME})")
+        itemsList.add(if (isLocal) "返回配置页 / 切换远程 Mac" else "返回配置页 / 切换平板本机")
+        itemsList.add(if (isLocal) "停止本机连接并返回配置" else "断开 SSH 隧道并退出")
+
+        val titlePrefix = if (isLocal) "哈基米本机" else "哈基米远程"
         AlertDialog.Builder(this)
-            .setTitle("哈基米远程 · ${SshTunnelService.snapshot.remoteHostLabel}")
-            .setItems(items) { _, which ->
-                when (which) {
-                    0 -> {
+            .setTitle("$titlePrefix · ${snap.remoteHostLabel.ifBlank { if (isLocal) "平板本机" else "Mac" }}")
+            .setItems(itemsList.toTypedArray()) { _, which ->
+                val offset = if (isLocal) 1 else 0
+                when {
+                    which == 0 -> {
                         val next = (curPreset + 1) % 3
                         applyZoomPreset(next, reload = true)
                         Toast.makeText(this, "已切换为：${presetLabels[next]}", Toast.LENGTH_SHORT).show()
                     }
-                    1 -> {
+                    which == 1 -> {
                         val nextHide = !curHideBar
                         store.saveHideStatusBar(nextHide)
                         applySystemBarMode(nextHide)
@@ -412,10 +435,11 @@ class WebWorkspaceActivity : AppCompatActivity() {
                             Toast.LENGTH_SHORT
                         ).show()
                     }
-                    2 -> webView.reload()
-                    3 -> AppUpdater.checkAndPrompt(this, silent = false)
-                    4 -> openConfigPage(finishWorkspace = false)
-                    5 -> {
+                    which == 2 -> webView.reload()
+                    isLocal && which == 3 -> restartLocalEngineAndReload()
+                    which == 3 + offset -> AppUpdater.checkAndPrompt(this, silent = false)
+                    which == 4 + offset -> openConfigPage(finishWorkspace = false)
+                    which == 5 + offset -> {
                         isDisconnectingByUser = true
                         SshTunnelService.stopTunnel(this)
                         openConfigPage(finishWorkspace = true)
@@ -423,6 +447,31 @@ class WebWorkspaceActivity : AppCompatActivity() {
                 }
             }
             .show()
+    }
+
+    private fun restartLocalEngineAndReload() {
+        val port = localPort
+        if (port <= 0) return
+        Toast.makeText(this, "正在重启平板本机引擎…", Toast.LENGTH_SHORT).show()
+        Thread {
+            try {
+                val res = SshTunnelService.postLocalGatewayApi(port, "restart-ls", "{}", 30_000)
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    if (res.optBoolean("ok", false)) {
+                        Toast.makeText(this, "本机引擎已重启，正在刷新…", Toast.LENGTH_SHORT).show()
+                        webView.reload()
+                    } else {
+                        Toast.makeText(this, "重启失败：${res.optString("error", "未知错误")}", Toast.LENGTH_LONG).show()
+                    }
+                }
+            } catch (e: Throwable) {
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    Toast.makeText(this, "重启失败：${e.message}", Toast.LENGTH_LONG).show()
+                }
+            }
+        }.start()
     }
 
     override fun onDestroy() {

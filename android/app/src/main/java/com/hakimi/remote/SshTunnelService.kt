@@ -5,12 +5,15 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import com.jcraft.jsch.ChannelExec
 import com.jcraft.jsch.JSch
 import com.jcraft.jsch.Session
@@ -37,6 +40,7 @@ enum class TunnelPhase {
 
 data class TunnelSnapshot(
     val phase: TunnelPhase = TunnelPhase.DISCONNECTED,
+    val connectionMode: String = ConfigStore.MODE_SSH,
     val message: String = "未连接",
     val localPort: Int = 0,
     val remoteHostLabel: String = "",
@@ -49,6 +53,10 @@ class SshTunnelService : Service() {
     companion object {
         const val ACTION_START = "com.hakimi.remote.ACTION_START"
         const val ACTION_STOP = "com.hakimi.remote.ACTION_STOP"
+        const val TERMUX_PACKAGE = "com.termux"
+        const val TERMUX_RUN_COMMAND_PERMISSION = "com.termux.permission.RUN_COMMAND"
+        const val TERMUX_LOCAL_START_SCRIPT = "/data/data/com.termux/files/home/.hakimi-local/start.sh"
+        const val TERMUX_LOCAL_UPDATE_SCRIPT = "/data/data/com.termux/files/home/.hakimi-local/update.sh"
         private const val CHANNEL_ID = "hakimi_ssh_tunnel_channel"
         private const val NOTIF_ID = 18081
 
@@ -86,9 +94,82 @@ class SshTunnelService : Service() {
             context.startService(intent)
         }
 
+        fun hasTermuxRunCommandPermission(context: Context): Boolean {
+            return ContextCompat.checkSelfPermission(context, TERMUX_RUN_COMMAND_PERMISSION) ==
+                PackageManager.PERMISSION_GRANTED
+        }
+
+        fun isTermuxInstalled(context: Context): Boolean {
+            return try {
+                context.packageManager.getPackageInfo(TERMUX_PACKAGE, 0)
+                true
+            } catch (_: Throwable) {
+                false
+            }
+        }
+
+        fun triggerTermuxLocalCommand(
+            context: Context,
+            commandPath: String,
+            args: Array<String> = emptyArray()
+        ): Pair<Boolean, String> {
+            if (!isTermuxInstalled(context)) {
+                return Pair(false, "未检测到 Termux，请先在平板安装 Termux")
+            }
+            if (!hasTermuxRunCommandPermission(context)) {
+                return Pair(false, "未授予 Termux 后台执行权限 (RUN_COMMAND)")
+            }
+            return try {
+                val intent = Intent("com.termux.RUN_COMMAND").apply {
+                    component = ComponentName(TERMUX_PACKAGE, "com.termux.app.RunCommandService")
+                    putExtra("com.termux.RUN_COMMAND_PATH", commandPath)
+                    if (args.isNotEmpty()) {
+                        putExtra("com.termux.RUN_COMMAND_ARGUMENTS", args)
+                    }
+                    putExtra("com.termux.RUN_COMMAND_WORKDIR", "/data/data/com.termux/files/home")
+                    putExtra("com.termux.RUN_COMMAND_BACKGROUND", true)
+                    putExtra("com.termux.RUN_COMMAND_SESSION_ACTION", "0")
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    context.startForegroundService(intent)
+                } else {
+                    context.startService(intent)
+                }
+                Pair(true, "ok")
+            } catch (e: Throwable) {
+                Pair(false, e.message ?: e.javaClass.simpleName)
+            }
+        }
+
+        fun postLocalGatewayApi(
+            port: Int,
+            apiName: String,
+            payloadJson: String = "{}",
+            readTimeoutMs: Int = 30_000
+        ): JSONObject {
+            val conn = (URL("http://127.0.0.1:$port/__hakimi__/api/$apiName").openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = 4_000
+                readTimeout = readTimeoutMs
+                useCaches = false
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json; charset=utf-8")
+            }
+            return try {
+                val bytes = payloadJson.toByteArray(Charsets.UTF_8)
+                conn.outputStream.use { it.write(bytes) }
+                val stream = if (conn.responseCode in 200..299) conn.inputStream else (conn.errorStream ?: conn.inputStream)
+                val body = BufferedReader(InputStreamReader(stream, Charsets.UTF_8)).use { it.readText() }
+                JSONObject(body.ifBlank { "{}" })
+            } finally {
+                conn.disconnect()
+            }
+        }
+
         @Synchronized
         private fun publish(
             phase: TunnelPhase? = null,
+            connectionMode: String? = null,
             message: String? = null,
             localPort: Int? = null,
             remoteHostLabel: String? = null,
@@ -102,6 +183,7 @@ class SshTunnelService : Service() {
             }
             snapshot = snapshot.copy(
                 phase = phase ?: snapshot.phase,
+                connectionMode = connectionMode ?: snapshot.connectionMode,
                 message = message ?: snapshot.message,
                 localPort = localPort ?: snapshot.localPort,
                 remoteHostLabel = remoteHostLabel ?: snapshot.remoteHostLabel,
@@ -149,7 +231,9 @@ class SshTunnelService : Service() {
             }
             ACTION_START -> {
                 lastDisconnectWasManual = false
-                promoteForeground("正在建立加密 SSH 隧道…")
+                val cfg = ConfigStore(this).load()
+                val fgText = if (cfg.isLocalMode()) "正在启动平板本机哈基米引擎…" else "正在建立加密 SSH 隧道…"
+                promoteForeground(fgText)
                 executor.execute { connectFlow() }
             }
         }
@@ -202,8 +286,13 @@ class SshTunnelService : Service() {
             this, 1, stopIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
+        val notifTitle = if (snap.connectionMode == ConfigStore.MODE_LOCAL) {
+            "哈基米本机引擎运行中"
+        } else {
+            "哈基米远程 SSH 隧道"
+        }
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("哈基米远程 SSH 隧道")
+            .setContentTitle(notifTitle)
             .setContentText(contentText)
             .setSmallIcon(R.drawable.ic_hakimi_launcher)
             .setOngoing(true)
@@ -244,6 +333,10 @@ class SshTunnelService : Service() {
     private fun connectFlow() {
         disconnectInternal("正在重置旧连接…")
         val cfg = ConfigStore(this).load()
+        if (cfg.isLocalMode()) {
+            connectLocalModeFlow(cfg)
+            return
+        }
         if (cfg.privateKeyPem.isBlank()) {
             disconnectInternal("请先生成或导入 Ed25519 SSH 私钥", isError = true)
             stopForeground(STOP_FOREGROUND_REMOVE)
@@ -263,7 +356,12 @@ class SshTunnelService : Service() {
             return
         }
 
-        publish(phase = TunnelPhase.CONNECTING, message = "初始化加密引擎…", logLine = "启动 SSH 连接流程")
+        publish(
+            phase = TunnelPhase.CONNECTING,
+            connectionMode = ConfigStore.MODE_SSH,
+            message = "初始化加密引擎…",
+            logLine = "启动 SSH 连接流程"
+        )
         try {
             KeyGenUtil.ensureBouncyCastleAndJsch()
             val jsch = JSch()
@@ -375,6 +473,7 @@ class SshTunnelService : Service() {
 
             publish(
                 phase = TunnelPhase.CONNECTED,
+                connectionMode = ConfigStore.MODE_SSH,
                 message = statusMsg,
                 localPort = localPort,
                 remoteHostLabel = hostLabel,
@@ -389,6 +488,99 @@ class SshTunnelService : Service() {
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
         }
+    }
+
+    private fun connectLocalModeFlow(cfg: TunnelConfig) {
+        val port = cfg.localGatewayPort.coerceIn(1, 65535)
+        val workspaceDir = cfg.localWorkspaceDir.ifBlank { ConfigStore.DEFAULT_LOCAL_WORKSPACE }
+        publish(
+            phase = TunnelPhase.CONNECTING,
+            connectionMode = ConfigStore.MODE_LOCAL,
+            message = "正在检测平板本机引擎 (127.0.0.1:$port)…",
+            logLine = "启动平板本机模式 (port=$port, workspace=$workspaceDir)"
+        )
+        try {
+            var health = probeGatewayHealth(port)
+            val alreadyLive = health != null &&
+                health.optString("mode", "") == "local" &&
+                health.optBoolean("hubAlive", false)
+
+            if (!alreadyLive) {
+                publish(
+                    phase = TunnelPhase.CONNECTING,
+                    connectionMode = ConfigStore.MODE_LOCAL,
+                    message = "本机引擎未运行，正在通过 Termux 后台启动…",
+                    logLine = "触发 Termux 后台拉起 $TERMUX_LOCAL_START_SCRIPT"
+                )
+                val (triggered, reason) = triggerTermuxLocalCommand(
+                    this,
+                    TERMUX_LOCAL_START_SCRIPT,
+                    arrayOf(port.toString(), workspaceDir)
+                )
+                if (!triggered) {
+                    publish(logLine = "提示：未能自动拉起 Termux（$reason），继续探测本机端口…")
+                }
+                for (attempt in 1..30) {
+                    Thread.sleep(700)
+                    val probe = probeGatewayHealth(port)
+                    if (probe != null) {
+                        health = probe
+                        if (probe.optBoolean("hubAlive", false)) break
+                    }
+                }
+            }
+
+            if (health == null) {
+                throw IllegalStateException(
+                    "平板本机网关 127.0.0.1:$port 未响应。请确认 Termux 已授予 RUN_COMMAND 权限且已配置 ~/.hakimi-local/start.sh"
+                )
+            }
+
+            val hostLabel = health.optString("hostname", "平板本机").ifBlank { "平板本机" }
+            val lsVer = health.optString("lsVersion", "")
+            val hubAlive = health.optBoolean("hubAlive", false)
+            val statusMsg = if (hubAlive) {
+                "已连接 $hostLabel (纯本地 v$lsVer)"
+            } else {
+                "本机网关已就绪（等待本机引擎启动）"
+            }
+
+            publish(
+                phase = TunnelPhase.CONNECTED,
+                connectionMode = ConfigStore.MODE_LOCAL,
+                message = statusMsg,
+                localPort = port,
+                remoteHostLabel = hostLabel,
+                lsVersion = lsVer,
+                logLine = "平板本机模式就绪：$statusMsg (http://127.0.0.1:$port/)"
+            )
+            updateNotification(statusMsg)
+            startLocalWatchdog(port)
+        } catch (e: Throwable) {
+            val errMsg = "本机模式启动失败：${e.message ?: e.javaClass.simpleName}"
+            disconnectInternal(errMsg, isError = true)
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+        }
+    }
+
+    private fun startLocalWatchdog(port: Int) {
+        watchdogFuture?.cancel(true)
+        var consecutiveFailures = 0
+        watchdogFuture = watchdogExec.scheduleWithFixedDelay({
+            if (snapshot.phase != TunnelPhase.CONNECTED || snapshot.connectionMode != ConfigStore.MODE_LOCAL) return@scheduleWithFixedDelay
+            val probe = probeGatewayHealth(port)
+            if (probe != null) {
+                consecutiveFailures = 0
+            } else {
+                consecutiveFailures++
+                if (consecutiveFailures >= 3) {
+                    disconnectInternal("平板本机网关已停止响应，请重新连接", isError = true)
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf()
+                }
+            }
+        }, 10, 10, TimeUnit.SECONDS)
     }
 
     private fun startWatchdog() {

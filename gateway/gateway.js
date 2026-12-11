@@ -20,13 +20,14 @@ const path = require('path');
 const http = require('http');
 const net = require('net');
 const crypto = require('crypto');
-const { execFileSync } = require('child_process');
+const { execFileSync, spawn } = require('child_process');
 
-const GATEWAY_VERSION = '1.0.0';
+const GATEWAY_VERSION = '1.1.0';
 const DEFAULT_GATEWAY_PORT = 18080;
 const DEFAULT_HAKIMI_ASAR = '/Applications/哈基米.app/Contents/Resources/app.asar';
 const HUB_CACHE_TTL_MS = 5000;
 const MAX_API_BODY_BYTES = 1024 * 1024;
+const CODE_RUN_TIMEOUT_MS = 120000;
 const OFFICIAL_ANTIGRAVITY_NAMES = new Set(['antigravity.app', 'antigravity.app.orig']);
 
 const ASAR_REQUIRED_ENTRIES = [
@@ -193,6 +194,11 @@ function createHakimiAsarResourceLoader(options = {}) {
     const modularInstaller = require(path.join(distDir, 'modular-installer.js'));
     const modulesConfig = require(path.join(distDir, 'modules-config.js'));
     const meterCollector = require(path.join(distDir, 'meter-collector.js'));
+    let meterQuotaCycle = null;
+    try {
+      const qcPath = path.join(distDir, 'meter-quota-cycle.js');
+      if (fs.existsSync(qcPath)) meterQuotaCycle = require(qcPath);
+    } catch {}
     const coreCode = fs.readFileSync(path.join(distDir, 'meter-core.js'), 'utf8');
     const rawRendererCode = fs.readFileSync(path.join(distDir, 'meter-renderer.js'), 'utf8');
     const dictRaw = fs.readFileSync(path.join(distDir, 'i18n', 'zh-CN.json'), 'utf8');
@@ -216,6 +222,9 @@ function createHakimiAsarResourceLoader(options = {}) {
       recordModelCalls: meterCollector.recordModelCalls,
       getPluginSettings: meterCollector.getPluginSettings,
       savePluginSettings: meterCollector.savePluginSettings,
+      saveQuotaCycleConfig: meterQuotaCycle?.saveQuotaCycleConfig || null,
+      resetQuotaCycleManual: meterQuotaCycle?.resetQuotaCycleManual || null,
+      calibrateQuotaCycleGroup: meterQuotaCycle?.calibrateQuotaCycleGroup || null,
     };
   }
 
@@ -271,8 +280,22 @@ function createHakimiAsarResourceLoader(options = {}) {
     return loadedBundle;
   }
 
+  function invalidate() {
+    if (loadedBundle && loadedBundle.distDir) {
+      const prefix = path.resolve(loadedBundle.distDir) + path.sep;
+      for (const k of Object.keys(require.cache)) {
+        if (k.startsWith(prefix)) {
+          delete require.cache[k];
+        }
+      }
+    }
+    loadedSig = '';
+    loadedBundle = null;
+  }
+
   return {
     ensureLoaded,
+    invalidate,
     isReady() {
       try {
         ensureLoaded();
@@ -330,6 +353,16 @@ function patchMeterRendererForCompanion(rendererCode) {
       );
     }
   }
+  // Companion/Android WebView has no Windows/Electron caption buttons (min/max/close), so never reserve the 138px #ag-wco-spacer on the top-right toolbar.
+  if (!out.includes('__HAKIMI_NO_WCO_SPACER__')) {
+    const wcoRe = /if\s*\(\s*\/\^Mac\|iPhone\|iPad\/i\.test\(plat\)\s*\)\s*return\s+0\s*;/;
+    if (wcoRe.test(out)) {
+      out = out.replace(
+        wcoRe,
+        '/* __HAKIMI_NO_WCO_SPACER__ */ if (globalThis.__HAKIMI_COMPANION__ === true || /^Mac|iPhone|iPad/i.test(plat)) return 0;'
+      );
+    }
+  }
   return out;
 }
 
@@ -345,24 +378,30 @@ function isHubProcessAlive(pid, appDataDir = 'antigravity') {
     return false;
   }
   if (process.platform === 'darwin' || process.platform === 'linux') {
+    let cmd = '';
     try {
-      const cmd = execFileSync('ps', ['-p', String(num), '-o', 'args='], {
+      cmd = execFileSync('ps', ['-p', String(num), '-o', 'args='], {
         encoding: 'utf8',
         timeout: 2000,
         stdio: ['ignore', 'pipe', 'ignore'],
       }).trim();
-      const padded = ` ${cmd} `;
-      if (!padded.includes('language_server')) return false;
-      if (!padded.includes(` --app_data_dir ${appDataDir} `) && !padded.includes(` --app_data_dir=${appDataDir} `)) {
-        return false;
-      }
-      if (padded.includes(' --app_data_dir antigravity-cli ') || padded.includes(' --app_data_dir=antigravity-cli ')) {
-        return false;
-      }
-      return true;
     } catch {
+      try {
+        if (process.platform === 'linux' && fs.existsSync(`/proc/${num}/cmdline`)) {
+          cmd = fs.readFileSync(`/proc/${num}/cmdline`, 'utf8').replace(/\0+/g, ' ').trim();
+        }
+      } catch {}
+    }
+    if (!cmd) return true; // Process exists (kill(pid,0) succeeded) and ps unavailable
+    const padded = ` ${cmd} `;
+    if (!padded.includes('language_server')) return false;
+    if (!padded.includes(` --app_data_dir ${appDataDir} `) && !padded.includes(` --app_data_dir=${appDataDir} `)) {
       return false;
     }
+    if (padded.includes(' --app_data_dir antigravity-cli ') || padded.includes(' --app_data_dir=antigravity-cli ')) {
+      return false;
+    }
+    return true;
   }
   return true;
 }
@@ -424,7 +463,7 @@ async function discoverLiveHub(options = {}) {
   if (!fs.existsSync(daemonDir)) return null;
   let files;
   try {
-    files = fs.readdirSync(daemonDir).filter((f) => /^hub_\d+\.json$/.test(f));
+    files = fs.readdirSync(daemonDir).filter((f) => /^(?:hub_\d+|ls_[a-f0-9]+)\.json$/i.test(f));
   } catch {
     return null;
   }
@@ -442,11 +481,12 @@ async function discoverLiveHub(options = {}) {
       const csrfToken = String(parsed?.csrfToken || '').trim();
       const lsVersion = String(parsed?.lsVersion || '').trim();
       if (!pid || !httpPort || !csrfToken) continue;
-      candidates.push({ file: full, mtimeMs: st.mtimeMs, pid, httpPort, httpsPort, csrfToken, lsVersion });
+      const isHubFile = /^hub_\d+\.json$/i.test(name);
+      candidates.push({ file: full, isHubFile, mtimeMs: st.mtimeMs, pid, httpPort, httpsPort, csrfToken, lsVersion });
     } catch {}
   }
 
-  candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  candidates.sort((a, b) => (Number(b.isHubFile) - Number(a.isHubFile)) || (b.mtimeMs - a.mtimeMs));
   for (const cand of candidates) {
     if (!checkPid(cand.pid)) continue;
     const healthy = await checkHealth(cand.httpPort);
@@ -530,7 +570,9 @@ function readJsonBody(req) {
 // Companion UI Asset Builders
 // ---------------------------------------------------------------------------
 function buildCompanionBridgeScript(meta = {}) {
-  const hostLabel = String(meta.hostLabel || os.hostname() || 'Mac').trim();
+  const mode = meta.mode === 'local' ? 'local' : 'remote';
+  const isLocal = mode === 'local';
+  const hostLabel = String(meta.hostLabel || (isLocal ? '平板本机' : os.hostname() || 'Mac')).trim();
   const chineseCfg = meta.chineseConfig || { enabled: true, language: 'zh-CN' };
   const settingsSnap = meta.settingsSnap || null;
   return `(function () {
@@ -538,11 +580,12 @@ function buildCompanionBridgeScript(meta = {}) {
   if (globalThis.__HAKIMI_COMPANION_BRIDGE_READY__) return;
   globalThis.__HAKIMI_COMPANION_BRIDGE_READY__ = true;
   globalThis.__HAKIMI_COMPANION__ = true;
-  globalThis.__AGContextMeterRemote = {
+  globalThis.__HAKIMI_MODE__ = ${JSON.stringify(mode)};
+  ${isLocal ? 'globalThis.__AGContextMeterRemote = null;' : `globalThis.__AGContextMeterRemote = {
     kind: 'ssh',
     hostId: 'companion',
     label: ${JSON.stringify(hostLabel)}
-  };
+  };`}
   globalThis.__AGY_I18N_CONFIG__ = ${JSON.stringify(chineseCfg)};
   globalThis.__AGY_CHINESE_CONFIG__ = globalThis.__AGY_I18N_CONFIG__;
   ${settingsSnap ? `globalThis.__AGContextMeterSettings = ${JSON.stringify(settingsSnap)};` : ''}
@@ -562,47 +605,92 @@ function buildCompanionBridgeScript(meta = {}) {
     return parsed || { ok: true };
   }
 
+  function openExternalUrlSafe(url) {
+    try {
+      if (typeof url !== 'string' || !/^https?:\\/\\//i.test(url)) return;
+      if (globalThis.HakimiAndroid && typeof globalThis.HakimiAndroid.openExternalUrl === 'function') {
+        globalThis.HakimiAndroid.openExternalUrl(url);
+        return;
+      }
+      window.open(url, '_blank', 'noopener,noreferrer');
+    } catch {}
+  }
+
+  const codeRunListeners = new Set();
+  const upgradeListeners = new Set();
+  const seenOpenUrlIds = new Set();
+
+  if (${isLocal ? 'true' : 'false'} && typeof EventSource === 'function') {
+    try {
+      const es = new EventSource('/__hakimi__/events');
+      es.addEventListener('code-block-run', (ev) => {
+        try {
+          const data = JSON.parse(ev.data);
+          for (const fn of codeRunListeners) { try { fn(data); } catch {} }
+        } catch {}
+      });
+      es.addEventListener('open-url', (ev) => {
+        try {
+          const data = JSON.parse(ev.data);
+          if (data && data.url && (!data.id || !seenOpenUrlIds.has(data.id))) {
+            if (data.id) seenOpenUrlIds.add(data.id);
+            openExternalUrlSafe(data.url);
+          }
+        } catch {}
+      });
+      es.addEventListener('upgrade-status', (ev) => {
+        try {
+          const data = JSON.parse(ev.data);
+          for (const fn of upgradeListeners) { try { fn(data); } catch {} }
+        } catch {}
+      });
+      es.addEventListener('local-reload', () => {
+        try {
+          setTimeout(() => { location.reload(); }, 600);
+        } catch {}
+      });
+    } catch {}
+  }
+
   globalThis.contextMeterAPI = {
     getTokenHistory: (force) => apiPost('token-history', { force: force === true }),
     syncOverlay: () => Promise.resolve({ ok: true }),
     recordCalls: (calls) => apiPost('record-calls', { calls: Array.isArray(calls) ? calls : [] }),
     getSettings: (opts) => apiPost('get-settings', opts || {}),
     saveSettings: (payload) => apiPost('save-settings', payload || {}),
-    saveQuotaCycleConfig: () => Promise.resolve({ ok: false, supported: false, error: '移动端伴侣模式不支持拼车本机周期修改' }),
-    resetQuotaCycle: () => Promise.resolve({ ok: false, supported: false }),
-    calibrateQuotaCycle: () => Promise.resolve({ ok: false, supported: false }),
-    openExternal: (url) => {
-      try { if (typeof url === 'string' && /^https?:\\/\\//i.test(url)) window.open(url, '_blank', 'noopener,noreferrer'); } catch {}
-      return Promise.resolve({ ok: true });
-    },
+    saveQuotaCycleConfig: ${isLocal ? "(payload) => apiPost('quota-cycle-save-config', payload || {})" : "() => Promise.resolve({ ok: false, supported: false, error: '移动端伴侣模式不支持拼车本机周期修改' })"},
+    resetQuotaCycle: ${isLocal ? "(payload) => apiPost('quota-cycle-reset', payload || {})" : "() => Promise.resolve({ ok: false, supported: false })"},
+    calibrateQuotaCycle: ${isLocal ? "(payload) => apiPost('quota-cycle-calibrate', payload || {})" : "() => Promise.resolve({ ok: false, supported: false })"},
+    openExternal: (url) => { openExternalUrlSafe(url); return Promise.resolve({ ok: true }); },
     compactSession: (cascadeId) => apiPost('compact-session', { cascadeId: String(cascadeId || '') }),
-    runCodeBlock: () => Promise.resolve({ ok: false, error: '移动端伴侣模式暂不开放一键本机执行' }),
-    stopCodeBlockRun: () => Promise.resolve({ ok: true }),
-    resolveCodeBlockCwd: () => Promise.resolve({ ok: false }),
-    onCodeBlockRunEvent: () => () => {},
+    runCodeBlock: ${isLocal ? "(payload) => apiPost('run-code-block', payload || {})" : "() => Promise.resolve({ ok: false, error: '移动端伴侣模式暂不开放一键本机执行' })"},
+    stopCodeBlockRun: ${isLocal ? "(runId) => apiPost('stop-code-block', { runId: String(runId || '') })" : "() => Promise.resolve({ ok: true })"},
+    resolveCodeBlockCwd: ${isLocal ? "(payload) => apiPost('resolve-code-block-cwd', payload || {})" : "() => Promise.resolve({ ok: false })"},
+    onCodeBlockRunEvent: ${isLocal ? "(fn) => { if (typeof fn === 'function') codeRunListeners.add(fn); return () => codeRunListeners.delete(fn); }" : "() => () => {}"},
     getFileOpenWithApps: () => Promise.resolve({ ok: true, apps: [] }),
     resolveLocalFile: () => Promise.resolve({ ok: false }),
     revealLocalFile: () => Promise.resolve({ ok: false }),
     openFileWithApp: () => Promise.resolve({ ok: false }),
     copyLocalFile: () => Promise.resolve({ ok: false }),
-    getCliUnlockStatus: () => Promise.resolve({ ok: true, supported: false }),
+    getCliUnlockStatus: ${isLocal ? "() => Promise.resolve({ ok: true, data: { status: 'patched', realPath: '~/.hakimi-local/bin/language_server', regionUnlock: { status: 'patched' } } })" : "() => Promise.resolve({ ok: true, supported: false })"},
     applyCliUnlock: () => Promise.resolve({ ok: false, supported: false }),
-    networkSettings: () => Promise.resolve({ ok: false, supported: false }),
-    sleepBlockerSettings: () => Promise.resolve({ ok: false, supported: false }),
-    restartHost: () => Promise.resolve({ ok: false, error: '移动端伴侣模式禁止重启远端宿主' }),
-    restartLanguageServers: () => Promise.resolve({ ok: false, error: '移动端伴侣模式禁止重启远端服务' }),
+    networkSettings: ${isLocal ? "() => Promise.resolve({ ok: true, data: { enabled: false, url: '', restartRequired: false } })" : "() => Promise.resolve({ ok: false, supported: false })"},
+    sleepBlockerSettings: ${isLocal ? "() => Promise.resolve({ ok: true, data: { keepDisplayAwake: false, mode: 'prevent-app-suspension', nativeKeepAwakeActive: true, patched: true } })" : "() => Promise.resolve({ ok: false, supported: false })"},
+    windowTabsSettings: () => Promise.resolve({ ok: true, data: { supported: false, mode: 'off' } }),
+    restartHost: ${isLocal ? "() => apiPost('restart-ls', {})" : "() => Promise.resolve({ ok: false, error: '移动端伴侣模式禁止重启远端宿主' })"},
+    restartLanguageServers: ${isLocal ? "() => apiPost('restart-ls', {})" : "() => Promise.resolve({ ok: false, error: '移动端伴侣模式禁止重启远端服务' })"},
     getModulesStatus: () => apiPost('modules-status', {}),
     toggleModule: (name, enable, opts) => apiPost('toggle-module', { name, enable, opts: opts || {} }),
-    getAccountsStatus: () => Promise.resolve({ ok: true, supported: false, accounts: [] }),
-    saveCurrentAccount: () => Promise.resolve({ ok: false, supported: false }),
-    switchAccount: () => Promise.resolve({ ok: false, supported: false }),
-    prepareAddAccount: () => Promise.resolve({ ok: false, supported: false }),
-    renameAccount: () => Promise.resolve({ ok: false, supported: false }),
-    removeAccount: () => Promise.resolve({ ok: false, supported: false }),
-    getHakimiUpgradeStatus: () => Promise.resolve({ ok: true, supported: false }),
-    syncHakimiUpgrade: () => Promise.resolve({ ok: false, supported: false }),
-    installHakimiUpgrade: () => Promise.resolve({ ok: false, supported: false }),
-    onHakimiUpgradeChanged: () => () => {},
+    getAccountsStatus: ${isLocal ? "() => apiPost('accounts-status', {})" : "() => Promise.resolve({ ok: true, supported: false, accounts: [] })"},
+    saveCurrentAccount: ${isLocal ? "(payload) => apiPost('accounts-save', payload || {})" : "() => Promise.resolve({ ok: false, supported: false })"},
+    switchAccount: ${isLocal ? "(payload) => apiPost('accounts-switch', payload || {})" : "() => Promise.resolve({ ok: false, supported: false })"},
+    prepareAddAccount: ${isLocal ? "() => apiPost('accounts-add', {})" : "() => Promise.resolve({ ok: false, supported: false })"},
+    renameAccount: ${isLocal ? "(payload) => apiPost('accounts-rename', payload || {})" : "() => Promise.resolve({ ok: false, supported: false })"},
+    removeAccount: ${isLocal ? "(payload) => apiPost('accounts-remove', payload || {})" : "() => Promise.resolve({ ok: false, supported: false })"},
+    getHakimiUpgradeStatus: ${isLocal ? "() => apiPost('upgrade-status', {})" : "() => Promise.resolve({ ok: true, supported: false })"},
+    syncHakimiUpgrade: ${isLocal ? "(opts) => apiPost('upgrade-sync', opts || {})" : "() => Promise.resolve({ ok: false, supported: false })"},
+    installHakimiUpgrade: ${isLocal ? "() => apiPost('upgrade-install', {})" : "() => Promise.resolve({ ok: false, supported: false })"},
+    onHakimiUpgradeChanged: ${isLocal ? "(fn) => { if (typeof fn === 'function') upgradeListeners.add(fn); return () => upgradeListeners.delete(fn); }" : "() => () => {}"},
     getHakimiIconStatus: () => Promise.resolve({ ok: true, supported: false }),
     pickHakimiIconFile: () => Promise.resolve({ ok: false, supported: false }),
     previewHakimiIcon: () => Promise.resolve({ ok: false, supported: false }),
@@ -623,6 +711,10 @@ html, body, #root {
   overflow: hidden;
   -webkit-overflow-scrolling: touch;
   overscroll-behavior: contain;
+}
+#ag-wco-spacer {
+  display: none !important;
+  width: 0 !important;
 }
 @media (max-width: 768px) {
   /* Reserve dedicated space in mobile title bar so conversation titles truncate cleanly before the quota & context rings */
@@ -706,9 +798,15 @@ function injectCompanionAssetsIntoHtml(html, bootstrapToken = null) {
 // Gateway HTTP + WebSocket Server
 // ---------------------------------------------------------------------------
 function createCompanionGatewayServer(options = {}) {
-  const hostLabel = options.hostLabel || os.hostname() || 'Mac';
+  const mode = options.mode === 'local' ? 'local' : 'remote';
+  const isLocal = mode === 'local';
+  const hostLabel = options.hostLabel || (isLocal ? '平板本机' : os.hostname() || 'Mac');
+  const localRuntimeDir = options.localRuntimeDir || path.join(os.homedir(), '.hakimi-local');
+  const workspaceDir = options.workspaceDir || path.join(os.homedir(), 'workspace');
   const gatewayHash = typeof options.gatewayHash === 'string' ? options.gatewayHash : SELF_GATEWAY_HASH;
   const resolveHubFn = typeof options.resolveHub === 'function' ? options.resolveHub : null;
+  const restartLocalLsOverride = typeof options.restartLocalLs === 'function' ? options.restartLocalLs : null;
+  const oauthTokenPathOverride = options.oauthTokenPath || null;
   const resourceLoader = createHakimiAsarResourceLoader({
     hakimiAsarPath: options.hakimiAsarPath,
     asarCacheDir: options.asarCacheDir,
@@ -718,6 +816,182 @@ function createCompanionGatewayServer(options = {}) {
   let cachedHub = null;
   let cachedHubAt = 0;
   const mobileCss = buildCompanionMobileCss();
+  const sseClients = new Set();
+  const activeRuns = new Map();
+  let lastRelayedOpenUrlId = '';
+  let openUrlPollTimer = null;
+  let upgradeState = {
+    ok: true,
+    supported: isLocal,
+    status: isLocal ? 'idle' : 'unsupported',
+    busy: false,
+    installed: null,
+    staged: null,
+    official: null,
+    hakimi: null,
+    hasAnyUpdate: false,
+    lastCheckedAt: null,
+    lastError: null,
+  };
+
+  function broadcastSse(eventName, data) {
+    if (!sseClients.size) return;
+    const payload = `event: ${eventName}\ndata: ${JSON.stringify(data)}\n\n`;
+    for (const res of [...sseClients]) {
+      try {
+        res.write(payload);
+      } catch {
+        sseClients.delete(res);
+      }
+    }
+  }
+
+  function pollPendingOpenUrl() {
+    if (!isLocal || !sseClients.size) return;
+    const p = path.join(localRuntimeDir, 'state', 'pending-open-url.json');
+    try {
+      if (!fs.existsSync(p)) return;
+      const d = JSON.parse(fs.readFileSync(p, 'utf8'));
+      if (!d || !d.url || !d.id) return;
+      if (d.id === lastRelayedOpenUrlId) return;
+      if (Date.now() - Number(d.createdAt || 0) > 120000) return;
+      lastRelayedOpenUrlId = d.id;
+      broadcastSse('open-url', { id: d.id, url: d.url });
+      try { fs.rmSync(p, { force: true }); } catch {}
+    } catch {}
+  }
+
+  if (isLocal) {
+    openUrlPollTimer = setInterval(pollPendingOpenUrl, 800);
+    if (typeof openUrlPollTimer.unref === 'function') openUrlPollTimer.unref();
+  }
+
+  function resolveLocalRuntimeScriptPath() {
+    const candidates = [
+      path.join(localRuntimeDir, 'local-runtime.js'),
+      path.join(__dirname, 'local-runtime.js'),
+    ];
+    for (const c of candidates) {
+      if (fs.existsSync(c)) return c;
+    }
+    return null;
+  }
+
+  function loadLocalRuntimeModule() {
+    const scriptPath = resolveLocalRuntimeScriptPath();
+    return scriptPath ? require(scriptPath) : null;
+  }
+
+  function resolveLocalShell() {
+    const prefix = process.env.PREFIX || '/data/data/com.termux/files/usr';
+    for (const c of [path.join(prefix, 'bin', 'bash'), process.env.SHELL, '/bin/bash', '/bin/sh']) {
+      if (c && fs.existsSync(c)) return c;
+    }
+    return '/bin/sh';
+  }
+
+  function getAccountsManifestPath() {
+    return path.join(localRuntimeDir, 'accounts', 'manifest.json');
+  }
+
+  function getOauthTokenPath() {
+    return oauthTokenPathOverride || path.join(os.homedir(), '.gemini', 'jetski-standalone-oauth-token');
+  }
+
+  function readAccountsManifest() {
+    const p = getAccountsManifestPath();
+    try {
+      if (fs.existsSync(p)) {
+        const parsed = JSON.parse(fs.readFileSync(p, 'utf8'));
+        if (parsed && Array.isArray(parsed.accounts)) return parsed;
+      }
+    } catch {}
+    return { activeId: '', accounts: [] };
+  }
+
+  function saveAccountsManifest(data) {
+    const p = getAccountsManifestPath();
+    fs.mkdirSync(path.dirname(p), { recursive: true, mode: 0o700 });
+    const tmp = `${p}.tmp.${process.pid}`;
+    fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + '\n', { mode: 0o600 });
+    fs.renameSync(tmp, p);
+  }
+
+  async function buildAccountsStatusSnapshot() {
+    const manifest = readAccountsManifest();
+    const tokenPath = getOauthTokenPath();
+    const hasActiveToken = fs.existsSync(tokenPath) && fs.statSync(tokenPath).size > 0;
+    let activeEmail = '';
+    let activeTierName = '';
+    if (hasActiveToken) {
+      try {
+        const hub = await getActiveHub(false);
+        if (hub) {
+          const st = await callHubRpc(hub, 'GetUserStatus', {});
+          activeEmail = String(st?.userStatus?.email || '').trim();
+          activeTierName = String(st?.userStatus?.userTier?.name || '').trim();
+        }
+      } catch {}
+    }
+    const profiles = manifest.accounts.map((a) => {
+      const vaultPresent = fs.existsSync(path.join(localRuntimeDir, 'accounts', `${a.id}.token`));
+      const matchByEmail = Boolean(activeEmail && a.email && a.email.toLowerCase() === activeEmail.toLowerCase());
+      const matchById = Boolean(!activeEmail && manifest.activeId && a.id === manifest.activeId);
+      const isActive = hasActiveToken && (matchByEmail || matchById);
+      if (isActive && !activeEmail && a.email) activeEmail = a.email;
+      if (isActive && !activeTierName && (a.tierName || a.tier)) activeTierName = a.tierName || a.tier;
+      return {
+        id: a.id,
+        email: a.email || '',
+        label: a.label || '',
+        tierName: a.tierName || a.tier || '',
+        isActive,
+        vaultPresent,
+        savedAt: a.savedAt || '',
+        lastSwitchedOutAt: a.lastSwitchedOutAt || null,
+      };
+    });
+    const currentUnsaved = hasActiveToken && !profiles.some((p) => p.isActive && p.vaultPresent);
+    return {
+      ok: true,
+      supported: true,
+      hasActiveToken,
+      activeEmail,
+      activeTierName,
+      currentUnsaved,
+      agyCliRunning: false,
+      agyCliPids: [],
+      profiles,
+    };
+  }
+
+  async function restartLocalLsNow() {
+    if (restartLocalLsOverride) {
+      const r = await restartLocalLsOverride();
+      cachedHub = null;
+      cachedHubAt = 0;
+      return r || { ok: true };
+    }
+    const scriptPath = resolveLocalRuntimeScriptPath();
+    if (!scriptPath) throw new Error('local-runtime.js unavailable');
+    const proc = spawn(process.execPath, [scriptPath, 'restart-ls', '--runtime-dir', localRuntimeDir], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const out = await new Promise((resolve, reject) => {
+      let stdout = '';
+      let stderr = '';
+      proc.stdout.on('data', (c) => { stdout += c.toString('utf8'); });
+      proc.stderr.on('data', (c) => { stderr += c.toString('utf8'); });
+      proc.on('error', reject);
+      proc.on('exit', (code) => {
+        if (code === 0) resolve(stdout.trim());
+        else reject(new Error(stderr.trim() || stdout.trim() || `restart-ls exited ${code}`));
+      });
+    });
+    cachedHub = null;
+    cachedHubAt = 0;
+    return { ok: true, detail: out };
+  }
 
   async function getActiveHub(force = false) {
     const now = Date.now();
@@ -743,7 +1017,11 @@ function createCompanionGatewayServer(options = {}) {
   }
 
   function sendOfflinePage(res, detail) {
-    const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/><title>哈基米伴侣网关</title><style>body{font-family:-apple-system,BlinkMacSystemFont,sans-serif;background:#0f172a;color:#e2e8f0;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:20px;box-sizing:border-box}.card{max-width:420px;background:#1e293b;border:1px solid #334155;border-radius:16px;padding:24px}h1{margin:0 0 12px;font-size:18px;color:#fff}p{margin:0 0 14px;font-size:14px;line-height:1.6;color:#94a3b8}button{background:#3b82f6;color:#fff;border:0;border-radius:10px;padding:10px 18px;font-size:14px;font-weight:600;cursor:pointer}</style></head><body><div class="card"><h1>未检测到运行中的 哈基米.app</h1><p>${String(detail || '请先确认目标 Mac 上已打开 哈基米.app，然后点下方重试。').replace(/[<>&]/g, '')}</p><button onclick="location.reload()">重新连接</button></div></body></html>`;
+    const title = isLocal ? '未检测到运行中的平板本机引擎' : '未检测到运行中的 哈基米.app';
+    const fallbackHint = isLocal
+      ? '本机 language_server 正在启动或未就绪，请稍候点击下方重试。'
+      : '请先确认目标 Mac 上已打开 哈基米.app，然后点下方重试。';
+    const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/><title>哈基米伴侣网关</title><style>body{font-family:-apple-system,BlinkMacSystemFont,sans-serif;background:#0f172a;color:#e2e8f0;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:20px;box-sizing:border-box}.card{max-width:420px;background:#1e293b;border:1px solid #334155;border-radius:16px;padding:24px}h1{margin:0 0 12px;font-size:18px;color:#fff}p{margin:0 0 14px;font-size:14px;line-height:1.6;color:#94a3b8}button{background:#3b82f6;color:#fff;border:0;border-radius:10px;padding:10px 18px;font-size:14px;font-weight:600;cursor:pointer}</style></head><body><div class="card"><h1>${title}</h1><p>${String(detail || fallbackHint).replace(/[<>&]/g, '')}</p><button onclick="location.reload()">重新连接</button></div></body></html>`;
     res.writeHead(503, {
       'Content-Type': 'text/html; charset=utf-8',
       'Cache-Control': 'no-store',
@@ -812,7 +1090,7 @@ function createCompanionGatewayServer(options = {}) {
         const cascadeId = String(body?.cascadeId || '').trim();
         if (!cascadeId) return sendJson(res, 400, { ok: false, error: '缺少 cascadeId' });
         const hub = await getActiveHub(false);
-        if (!hub) return sendJson(res, 503, { ok: false, error: '远端哈基米服务未运行' });
+        if (!hub) return sendJson(res, 503, { ok: false, error: isLocal ? '本机哈基米服务未运行' : '远端哈基米服务未运行' });
         const cmdRes = await callHubRpc(hub, 'GetSlashCommands', { cascadeId });
         const list = cmdRes?.slashCommands || cmdRes?.commands || [];
         const compactCmd = Array.isArray(list)
@@ -824,6 +1102,324 @@ function createCompanionGatewayServer(options = {}) {
         });
         return sendJson(res, 200, { ok: true });
       }
+
+      if (isLocal && apiName === 'quota-cycle-save-config') {
+        if (typeof bundle.saveQuotaCycleConfig !== 'function') {
+          return sendJson(res, 200, { ok: false, supported: false, error: '当前模块版本不支持拼车周期配置' });
+        }
+        return sendJson(res, 200, bundle.saveQuotaCycleConfig(body || {}));
+      }
+      if (isLocal && apiName === 'quota-cycle-reset') {
+        if (typeof bundle.resetQuotaCycleManual !== 'function') {
+          return sendJson(res, 200, { ok: false, supported: false });
+        }
+        return sendJson(res, 200, bundle.resetQuotaCycleManual(body || {}));
+      }
+      if (isLocal && apiName === 'quota-cycle-calibrate') {
+        if (typeof bundle.calibrateQuotaCycleGroup !== 'function') {
+          return sendJson(res, 200, { ok: false, supported: false });
+        }
+        return sendJson(res, 200, bundle.calibrateQuotaCycleGroup(body || {}));
+      }
+
+      if (isLocal && apiName === 'resolve-code-block-cwd') {
+        const cwd = fs.existsSync(workspaceDir) ? workspaceDir : os.homedir();
+        return sendJson(res, 200, { ok: true, cwd, cwdSource: fs.existsSync(workspaceDir) ? 'workspace' : 'home' });
+      }
+      if (isLocal && apiName === 'run-code-block') {
+        const command = String(body?.command || '').trim();
+        if (!command) return sendJson(res, 400, { ok: false, error: '命令为空' });
+        const cwd = fs.existsSync(workspaceDir) ? workspaceDir : os.homedir();
+        const runId = `run_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+        const shellBin = resolveLocalShell();
+        const startedAt = Date.now();
+        const child = spawn(shellBin, ['-c', command], {
+          cwd,
+          detached: true,
+          stdio: ['ignore', 'pipe', 'pipe'],
+          env: process.env,
+        });
+        const rec = { child, stopped: false, timedOut: false, timer: null };
+        rec.timer = setTimeout(() => {
+          rec.timedOut = true;
+          try { process.kill(-child.pid, 'SIGKILL'); } catch { try { child.kill('SIGKILL'); } catch {} }
+        }, CODE_RUN_TIMEOUT_MS);
+        activeRuns.set(runId, rec);
+
+        child.stdout.on('data', (chunk) => {
+          broadcastSse('code-block-run', { runId, type: 'chunk', stream: 'stdout', text: chunk.toString('utf8') });
+        });
+        child.stderr.on('data', (chunk) => {
+          broadcastSse('code-block-run', { runId, type: 'chunk', stream: 'stderr', text: chunk.toString('utf8') });
+        });
+        child.on('error', (err) => {
+          clearTimeout(rec.timer);
+          activeRuns.delete(runId);
+          broadcastSse('code-block-run', {
+            runId,
+            type: 'exit',
+            exitCode: null,
+            error: err?.message || String(err),
+            durationMs: Date.now() - startedAt,
+          });
+        });
+        child.on('close', (exitCode, signal) => {
+          clearTimeout(rec.timer);
+          activeRuns.delete(runId);
+          broadcastSse('code-block-run', {
+            runId,
+            type: 'exit',
+            exitCode,
+            signal,
+            stopped: rec.stopped,
+            timedOut: rec.timedOut,
+            durationMs: Date.now() - startedAt,
+          });
+        });
+        return sendJson(res, 200, {
+          ok: true,
+          runId,
+          mode: 'inline',
+          cwd,
+          cwdSource: fs.existsSync(workspaceDir) ? 'workspace' : 'home',
+        });
+      }
+      if (isLocal && apiName === 'stop-code-block') {
+        const runId = String(body?.runId || '').trim();
+        const rec = activeRuns.get(runId);
+        if (rec) {
+          rec.stopped = true;
+          clearTimeout(rec.timer);
+          try { process.kill(-rec.child.pid, 'SIGTERM'); } catch { try { rec.child.kill('SIGTERM'); } catch {} }
+          setTimeout(() => {
+            try { process.kill(-rec.child.pid, 'SIGKILL'); } catch {}
+          }, 800);
+        }
+        return sendJson(res, 200, { ok: true });
+      }
+
+      if (isLocal && apiName === 'restart-ls') {
+        await restartLocalLsNow();
+        return sendJson(res, 200, { ok: true });
+      }
+
+      if (isLocal && apiName === 'accounts-status') {
+        return sendJson(res, 200, await buildAccountsStatusSnapshot());
+      }
+      if (isLocal && apiName === 'accounts-save') {
+        const tokenPath = getOauthTokenPath();
+        if (!fs.existsSync(tokenPath) || fs.statSync(tokenPath).size === 0) {
+          return sendJson(res, 400, { ok: false, error: '当前尚未登录，无可保存凭据' });
+        }
+        let email = String(body?.email || '').trim();
+        let tierName = String(body?.tierName || body?.tier || '').trim();
+        try {
+          const hub = await getActiveHub(false);
+          if (hub) {
+            const st = await callHubRpc(hub, 'GetUserStatus', {});
+            if (!email) email = String(st?.userStatus?.email || '').trim();
+            if (!tierName) tierName = String(st?.userStatus?.userTier?.name || '').trim();
+          }
+        } catch {}
+        const label = String(body?.label || '').trim();
+        const manifest = readAccountsManifest();
+        let entry = email
+          ? manifest.accounts.find((a) => a.email && a.email.toLowerCase() === email.toLowerCase())
+          : null;
+        if (!entry) {
+          entry = {
+            id: `acc_${crypto.randomBytes(6).toString('hex')}`,
+            email: email || label || `account-${Date.now().toString().slice(-4)}`,
+            label,
+            tierName,
+            savedAt: new Date().toISOString(),
+            lastSwitchedOutAt: null,
+          };
+          manifest.accounts.push(entry);
+        } else {
+          if (label) entry.label = label;
+          if (tierName) entry.tierName = tierName;
+          entry.savedAt = new Date().toISOString();
+        }
+        const vaultDir = path.join(localRuntimeDir, 'accounts');
+        fs.mkdirSync(vaultDir, { recursive: true, mode: 0o700 });
+        fs.writeFileSync(path.join(vaultDir, `${entry.id}.token`), fs.readFileSync(tokenPath), { mode: 0o600 });
+        manifest.activeId = entry.id;
+        saveAccountsManifest(manifest);
+        const status = await buildAccountsStatusSnapshot();
+        return sendJson(res, 200, { ok: true, id: entry.id, email: entry.email, profile: entry, status });
+      }
+      if (isLocal && apiName === 'accounts-switch') {
+        const targetId = String(body?.targetId || body?.id || '').trim();
+        const manifest = readAccountsManifest();
+        const entry = manifest.accounts.find((a) => a.id === targetId);
+        if (!entry) return sendJson(res, 404, { ok: false, error: '未找到目标账号档位' });
+        const snapPath = path.join(localRuntimeDir, 'accounts', `${entry.id}.token`);
+        if (!fs.existsSync(snapPath)) return sendJson(res, 404, { ok: false, error: '账号凭据快照丢失' });
+        if (manifest.activeId && manifest.activeId !== entry.id) {
+          const prev = manifest.accounts.find((a) => a.id === manifest.activeId);
+          if (prev) prev.lastSwitchedOutAt = new Date().toISOString();
+        }
+        const tokenPath = getOauthTokenPath();
+        fs.mkdirSync(path.dirname(tokenPath), { recursive: true, mode: 0o700 });
+        const tmp = `${tokenPath}.tmp.${process.pid}`;
+        fs.writeFileSync(tmp, fs.readFileSync(snapPath), { mode: 0o600 });
+        fs.renameSync(tmp, tokenPath);
+        manifest.activeId = entry.id;
+        saveAccountsManifest(manifest);
+        await restartLocalLsNow();
+        broadcastSse('local-reload', { reason: 'account-switched', targetId: entry.id });
+        return sendJson(res, 200, { ok: true, coldSwitching: true, switchedTo: entry.email, targetProfile: entry });
+      }
+      if (isLocal && apiName === 'accounts-add') {
+        const tokenPath = getOauthTokenPath();
+        const manifest = readAccountsManifest();
+        if (manifest.activeId) {
+          const prev = manifest.accounts.find((a) => a.id === manifest.activeId);
+          if (prev) prev.lastSwitchedOutAt = new Date().toISOString();
+        }
+        try { fs.rmSync(tokenPath, { force: true }); } catch {}
+        manifest.activeId = '';
+        saveAccountsManifest(manifest);
+        await restartLocalLsNow();
+        broadcastSse('local-reload', { reason: 'account-add' });
+        return sendJson(res, 200, { ok: true, coldSwitching: true });
+      }
+      if (isLocal && apiName === 'accounts-rename') {
+        const targetId = String(body?.targetId || body?.id || '').trim();
+        const label = String(body?.label || '').trim();
+        if (!targetId) return sendJson(res, 400, { ok: false, error: '缺少参数' });
+        const manifest = readAccountsManifest();
+        const entry = manifest.accounts.find((a) => a.id === targetId);
+        if (!entry) return sendJson(res, 404, { ok: false, error: '未找到账号' });
+        entry.label = label;
+        saveAccountsManifest(manifest);
+        return sendJson(res, 200, { ok: true, status: await buildAccountsStatusSnapshot() });
+      }
+      if (isLocal && apiName === 'accounts-remove') {
+        const targetId = String(body?.targetId || body?.id || '').trim();
+        const manifest = readAccountsManifest();
+        manifest.accounts = manifest.accounts.filter((a) => a.id !== targetId);
+        if (manifest.activeId === targetId) manifest.activeId = '';
+        saveAccountsManifest(manifest);
+        try { fs.rmSync(path.join(localRuntimeDir, 'accounts', `${targetId}.token`), { force: true }); } catch {}
+        return sendJson(res, 200, { ok: true, status: await buildAccountsStatusSnapshot() });
+      }
+
+      if (isLocal && apiName === 'upgrade-status') {
+        const lr = loadLocalRuntimeModule();
+        if (!lr) return sendJson(res, 200, { ok: true, supported: false, status: 'unsupported' });
+        const st = await lr.getFullLocalStatus(lr.getRuntimePaths(localRuntimeDir));
+        const installed = {
+          antigravityVersion: st.installedLsVersion || '?',
+          hakimiCommit: st.installedHakimiSha || '',
+          hakimiCommitShort: (st.installedHakimiSha || '').slice(0, 7) || 'local',
+        };
+        return sendJson(res, 200, {
+          ...upgradeState,
+          ok: true,
+          supported: true,
+          installed,
+          installedLsVersion: st.installedLsVersion,
+          installedHakimiSha: st.installedHakimiSha,
+          installedHakimiRepo: st.installedHakimiRepo,
+          updatedAt: st.updatedAt,
+        });
+      }
+      if (isLocal && apiName === 'upgrade-sync') {
+        const lr = loadLocalRuntimeModule();
+        if (!lr) return sendJson(res, 500, { ok: false, error: 'local-runtime.js unavailable' });
+        upgradeState = { ...upgradeState, ok: true, supported: true, status: 'checking', busy: true, lastError: null };
+        broadcastSse('upgrade-status', upgradeState);
+        try {
+          const resCheck = await lr.checkUpdates(lr.getRuntimePaths(localRuntimeDir));
+          const installed = {
+            antigravityVersion: resCheck.official.installedVersion || '?',
+            hakimiCommit: resCheck.hakimi.installedSha || '',
+            hakimiCommitShort: (resCheck.hakimi.installedSha || '').slice(0, 7) || 'local',
+          };
+          const staged = resCheck.hasAnyUpdate
+            ? {
+                targetAntigravityVersion: resCheck.official.latestVersion,
+                targetHakimiCommit: resCheck.hakimi.latestSha,
+                targetHakimiCommitShort: (resCheck.hakimi.latestSha || '').slice(0, 7) || 'latest',
+                antigravityChanged: Boolean(resCheck.official.hasUpdate),
+                hakimiChanged: Boolean(resCheck.hakimi.hasUpdate),
+              }
+            : null;
+          upgradeState = {
+            ok: true,
+            supported: true,
+            status: resCheck.hasAnyUpdate ? 'ready' : 'idle',
+            busy: false,
+            installed,
+            staged,
+            official: resCheck.official,
+            hakimi: resCheck.hakimi,
+            hasAnyUpdate: resCheck.hasAnyUpdate,
+            lastCheckedAt: new Date().toISOString(),
+            lastError: null,
+          };
+          broadcastSse('upgrade-status', upgradeState);
+          return sendJson(res, 200, upgradeState);
+        } catch (err) {
+          upgradeState = {
+            ...upgradeState,
+            ok: true,
+            supported: true,
+            status: 'error',
+            busy: false,
+            lastError: err?.message || String(err),
+            lastCheckedAt: new Date().toISOString(),
+          };
+          broadcastSse('upgrade-status', upgradeState);
+          return sendJson(res, 200, upgradeState);
+        }
+      }
+      if (isLocal && apiName === 'upgrade-install') {
+        const lr = loadLocalRuntimeModule();
+        if (!lr) return sendJson(res, 500, { ok: false, error: 'local-runtime.js unavailable' });
+        upgradeState = { ...upgradeState, ok: true, supported: true, status: 'staging', busy: true, lastError: null };
+        broadcastSse('upgrade-status', upgradeState);
+        try {
+          const upd = await lr.runUpdateFlow(lr.getRuntimePaths(localRuntimeDir), { restart: false });
+          resourceLoader.invalidate();
+          await restartLocalLsNow();
+          const installed = {
+            antigravityVersion: upd.meta.lsVersion,
+            hakimiCommit: upd.meta.hakimiSha,
+            hakimiCommitShort: (upd.meta.hakimiSha || '').slice(0, 7),
+          };
+          upgradeState = {
+            ok: true,
+            supported: true,
+            status: 'idle',
+            busy: false,
+            installed,
+            staged: null,
+            official: { installedVersion: upd.meta.lsVersion, latestVersion: upd.meta.lsVersion, hasUpdate: false },
+            hakimi: { installedSha: upd.meta.hakimiSha, latestSha: upd.meta.hakimiSha, hasUpdate: false },
+            hasAnyUpdate: false,
+            lastCheckedAt: new Date().toISOString(),
+            lastError: null,
+          };
+          broadcastSse('upgrade-status', upgradeState);
+          broadcastSse('local-reload', { reason: 'upgraded', meta: upd.meta });
+          return sendJson(res, 200, upgradeState);
+        } catch (err) {
+          upgradeState = {
+            ...upgradeState,
+            ok: true,
+            supported: true,
+            status: 'error',
+            busy: false,
+            lastError: err?.message || String(err),
+          };
+          broadcastSse('upgrade-status', upgradeState);
+          return sendJson(res, 500, { ok: false, error: err?.message || String(err) });
+        }
+      }
+
       return sendJson(res, 404, { ok: false, error: `Unknown API: ${apiName}` });
     } catch (e) {
       return sendJson(res, 500, { ok: false, error: e?.message || String(e) });
@@ -846,9 +1442,11 @@ function createCompanionGatewayServer(options = {}) {
     // 1. Gateway health & internal Hakimi companion assets/APIs
     if (pathname === '/__hakimi__/health') {
       const hub = await getActiveHub(true);
+      const tokenPath = getOauthTokenPath();
       return sendJson(res, 200, {
         ok: true,
         companion: true,
+        mode,
         gatewayVersion: GATEWAY_VERSION,
         gatewayHash,
         hostname: hostLabel,
@@ -858,7 +1456,28 @@ function createCompanionGatewayServer(options = {}) {
         httpPort: hub ? hub.httpPort : null,
         httpsPort: hub ? hub.httpsPort : null,
         asarReady: resourceLoader.isReady(),
+        hasAuthToken: isLocal ? (fs.existsSync(tokenPath) && fs.statSync(tokenPath).size > 0) : undefined,
       });
+    }
+
+    if (pathname === '/__hakimi__/events') {
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache',
+        Connection: 'keep-alive',
+      });
+      res.write('event: connected\ndata: {"ok":true}\n\n');
+      sseClients.add(res);
+      pollPendingOpenUrl();
+      const hb = setInterval(() => {
+        try { res.write(': keepalive\n\n'); } catch {}
+      }, 20000);
+      if (typeof hb.unref === 'function') hb.unref();
+      req.on('close', () => {
+        clearInterval(hb);
+        sseClients.delete(res);
+      });
+      return;
     }
 
     if (pathname === '/__hakimi__/mobile.css') {
@@ -890,7 +1509,7 @@ function createCompanionGatewayServer(options = {}) {
         const snap = bundle.getPluginSettings();
         if (snap && snap.ok) settingsSnap = snap;
       } catch {}
-      const js = buildCompanionBridgeScript({ hostLabel, chineseConfig, settingsSnap });
+      const js = buildCompanionBridgeScript({ mode, hostLabel, chineseConfig, settingsSnap });
       res.writeHead(200, {
         'Content-Type': 'application/javascript; charset=utf-8',
         'Cache-Control': 'no-store',
@@ -1070,6 +1689,19 @@ function createCompanionGatewayServer(options = {}) {
       });
     },
     close() {
+      if (openUrlPollTimer) {
+        clearInterval(openUrlPollTimer);
+        openUrlPollTimer = null;
+      }
+      for (const client of [...sseClients]) {
+        try { client.end(); } catch {}
+      }
+      sseClients.clear();
+      for (const [, rec] of activeRuns) {
+        clearTimeout(rec.timer);
+        try { process.kill(-rec.child.pid, 'SIGKILL'); } catch {}
+      }
+      activeRuns.clear();
       return new Promise((resolve) => server.close(() => resolve()));
     },
   };
@@ -1078,6 +1710,11 @@ function createCompanionGatewayServer(options = {}) {
 function parseCliArgs(argv) {
   let port = DEFAULT_GATEWAY_PORT;
   let hakimiAsarPath = DEFAULT_HAKIMI_ASAR;
+  let mode = 'remote';
+  let payloadDistDir = null;
+  let localRuntimeDir = null;
+  let workspaceDir = null;
+  let hostLabel = null;
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if ((a === '--port' || a === '-p') && argv[i + 1]) {
@@ -1090,18 +1727,45 @@ function parseCliArgs(argv) {
       hakimiAsarPath = argv[++i];
     } else if (a.startsWith('--asar=')) {
       hakimiAsarPath = a.slice('--asar='.length);
+    } else if (a === '--mode' && argv[i + 1]) {
+      mode = argv[++i] === 'local' ? 'local' : 'remote';
+    } else if (a.startsWith('--mode=')) {
+      mode = a.slice('--mode='.length) === 'local' ? 'local' : 'remote';
+    } else if (a === '--payload-dist-dir' && argv[i + 1]) {
+      payloadDistDir = argv[++i];
+    } else if (a.startsWith('--payload-dist-dir=')) {
+      payloadDistDir = a.slice('--payload-dist-dir='.length);
+    } else if (a === '--local-runtime-dir' && argv[i + 1]) {
+      localRuntimeDir = argv[++i];
+    } else if (a.startsWith('--local-runtime-dir=')) {
+      localRuntimeDir = a.slice('--local-runtime-dir='.length);
+    } else if (a === '--workspace-dir' && argv[i + 1]) {
+      workspaceDir = argv[++i];
+    } else if (a.startsWith('--workspace-dir=')) {
+      workspaceDir = a.slice('--workspace-dir='.length);
+    } else if (a === '--host-label' && argv[i + 1]) {
+      hostLabel = argv[++i];
+    } else if (a.startsWith('--host-label=')) {
+      hostLabel = a.slice('--host-label='.length);
     }
   }
-  return { port, hakimiAsarPath };
+  return { port, hakimiAsarPath, mode, payloadDistDir, localRuntimeDir, workspaceDir, hostLabel };
 }
 
 async function main() {
-  const { port, hakimiAsarPath } = parseCliArgs(process.argv.slice(2));
-  const gw = createCompanionGatewayServer({ hakimiAsarPath });
-  const addr = await gw.listen(port);
+  const cli = parseCliArgs(process.argv.slice(2));
+  const gw = createCompanionGatewayServer({
+    hakimiAsarPath: cli.hakimiAsarPath,
+    mode: cli.mode,
+    payloadDistDir: cli.payloadDistDir || undefined,
+    localRuntimeDir: cli.localRuntimeDir || undefined,
+    workspaceDir: cli.workspaceDir || undefined,
+    hostLabel: cli.hostLabel || undefined,
+  });
+  const addr = await gw.listen(cli.port);
   const hub = await gw.getActiveHub(true);
   console.log(
-    `[HakimiRemoteGateway] listening on http://${addr.host}:${addr.port} (hash=${SELF_GATEWAY_HASH.slice(0, 12)}, asar=${
+    `[HakimiRemoteGateway] listening on http://${addr.host}:${addr.port} (mode=${cli.mode}, hash=${SELF_GATEWAY_HASH.slice(0, 12)}, asar=${
       gw.resourceLoader.isReady() ? 'ok' : 'missing'
     }, hub=${hub ? `pid=${hub.pid},v=${hub.lsVersion},http=${hub.httpPort}` : 'waiting'})`
   );

@@ -4,6 +4,9 @@ import android.content.Context
 import org.json.JSONObject
 
 data class TunnelConfig(
+    val connectionMode: String = ConfigStore.MODE_SSH,
+    val localGatewayPort: Int = ConfigStore.DEFAULT_LOCAL_PORT,
+    val localWorkspaceDir: String = ConfigStore.DEFAULT_LOCAL_WORKSPACE,
     val useJumpHost: Boolean = false,
     val jumpHost: String = "",
     val jumpPort: Int = 22,
@@ -20,7 +23,12 @@ data class TunnelConfig(
     val hideStatusBar: Boolean = true,
     val updateRepo: String = BuildConfig.DEFAULT_UPDATE_REPO
 ) {
+    fun isLocalMode(): Boolean = connectionMode == ConfigStore.MODE_LOCAL
+
     fun isReadyForAutoConnect(): Boolean {
+        if (isLocalMode()) {
+            return localGatewayPort in 1..65535
+        }
         if (privateKeyPem.isBlank()) return false
         if (targetHost.isBlank() || targetUser.isBlank()) return false
         if (useJumpHost && (jumpHost.isBlank() || jumpUser.isBlank())) return false
@@ -29,9 +37,23 @@ data class TunnelConfig(
 }
 
 class ConfigStore(context: Context) {
+    companion object {
+        const val MODE_SSH = "ssh"
+        const val MODE_LOCAL = "local"
+        const val DEFAULT_LOCAL_PORT = 18081
+        const val DEFAULT_LOCAL_WORKSPACE = "/data/data/com.termux/files/home/workspace"
+    }
+
     private val prefs = context.getSharedPreferences("hakimi_remote_cfg_v1", Context.MODE_PRIVATE)
 
     fun load(): TunnelConfig = TunnelConfig(
+        connectionMode = prefs.getString("connectionMode", MODE_SSH)
+            ?.takeIf { it == MODE_LOCAL || it == MODE_SSH } ?: MODE_SSH,
+        localGatewayPort = prefs.getInt("localGatewayPort", DEFAULT_LOCAL_PORT).coerceIn(1, 65535),
+        localWorkspaceDir = prefs.getString("localWorkspaceDir", DEFAULT_LOCAL_WORKSPACE)
+            ?.trim()
+            .takeUnless { it.isNullOrEmpty() }
+            ?: DEFAULT_LOCAL_WORKSPACE,
         useJumpHost = prefs.getBoolean("useJumpHost", false),
         jumpHost = prefs.getString("jumpHost", "") ?: "",
         jumpPort = prefs.getInt("jumpPort", 22),
@@ -53,7 +75,11 @@ class ConfigStore(context: Context) {
     )
 
     fun save(cfg: TunnelConfig) {
+        val normMode = if (cfg.connectionMode == MODE_LOCAL) MODE_LOCAL else MODE_SSH
         prefs.edit()
+            .putString("connectionMode", normMode)
+            .putInt("localGatewayPort", cfg.localGatewayPort.coerceIn(1, 65535))
+            .putString("localWorkspaceDir", cfg.localWorkspaceDir.trim().ifEmpty { DEFAULT_LOCAL_WORKSPACE })
             .putBoolean("useJumpHost", cfg.useJumpHost)
             .putString("jumpHost", cfg.jumpHost.trim())
             .putInt("jumpPort", cfg.jumpPort.coerceIn(1, 65535))
@@ -72,6 +98,11 @@ class ConfigStore(context: Context) {
             .apply()
     }
 
+    fun saveConnectionMode(mode: String) {
+        val normMode = if (mode == MODE_LOCAL) MODE_LOCAL else MODE_SSH
+        prefs.edit().putString("connectionMode", normMode).apply()
+    }
+
     fun saveUpdateRepo(repo: String) {
         prefs.edit().putString("updateRepo", repo.trim().ifEmpty { BuildConfig.DEFAULT_UPDATE_REPO }).apply()
     }
@@ -87,7 +118,12 @@ class ConfigStore(context: Context) {
     fun importJson(rawJson: String): TunnelConfig {
         val obj = JSONObject(rawJson.trim())
         val cur = load()
+        val rawMode = obj.optString("connectionMode", cur.connectionMode)
+        val normMode = if (rawMode == MODE_LOCAL) MODE_LOCAL else MODE_SSH
         val updated = cur.copy(
+            connectionMode = if (obj.has("connectionMode")) normMode else cur.connectionMode,
+            localGatewayPort = obj.optInt("localGatewayPort", cur.localGatewayPort),
+            localWorkspaceDir = if (obj.has("localWorkspaceDir")) obj.optString("localWorkspaceDir", cur.localWorkspaceDir) else cur.localWorkspaceDir,
             useJumpHost = if (obj.has("useJumpHost")) obj.optBoolean("useJumpHost", cur.useJumpHost) else cur.useJumpHost,
             jumpHost = obj.optString("jumpHost", cur.jumpHost),
             jumpPort = obj.optInt("jumpPort", cur.jumpPort),
