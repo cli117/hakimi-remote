@@ -831,12 +831,33 @@ async function checkUpdates(paths, options = {}) {
   };
 }
 
+async function syncLocalGatewayFromGitHub(paths, remoteRepo = 'cli117/hakimi-remote') {
+  const cleanRepo = String(remoteRepo || 'cli117/hakimi-remote').trim();
+  if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(cleanRepo)) return { updated: false };
+  const url = `https://raw.githubusercontent.com/${cleanRepo}/main/gateway/gateway.js`;
+  const tmpFile = path.join(paths.root, `.gateway.dl.${process.pid}.${Date.now()}.js`);
+  try {
+    const buf = await httpsGetBuffer(url, { timeoutMs: 20000 });
+    if (!buf || buf.length < 4096 || !buf.toString('utf8', 0, 200).includes('Hakimi')) {
+      return { updated: false };
+    }
+    fs.writeFileSync(tmpFile, buf, { mode: 0o700 });
+    execFileSync(process.execPath, ['--check', tmpFile], { timeout: 10000 });
+    fs.renameSync(tmpFile, paths.gatewayScript);
+    return { updated: true, bytes: buf.length };
+  } catch {
+    try { fs.rmSync(tmpFile, { force: true }); } catch {}
+    return { updated: false };
+  }
+}
+
 async function runUpdateFlow(paths, options = {}) {
   const prevMeta = readJsonSafe(paths.metaFile, {}) || {};
   const repo = options.hakimiRepo || prevMeta.hakimiRepo || DEFAULT_HAKIMI_REPO;
 
   const hakimiCommit = await updateHakimiDistFromGitHub(paths, repo);
   const lsRes = await updateOfficialLanguageServer(paths, { force: options.force === true });
+  const gwSync = await syncLocalGatewayFromGitHub(paths);
 
   const newMeta = {
     lsVersion: lsRes.version,
@@ -852,7 +873,7 @@ async function runUpdateFlow(paths, options = {}) {
     await startLocalLs(paths, { forceRestart: true, lsVersion: lsRes.version });
     await startLocalGateway(paths, { port: options.port || DEFAULT_LOCAL_PORT, forceRestart: true });
   }
-  return { ok: true, meta: newMeta, ls: lsRes, hakimi: hakimiCommit };
+  return { ok: true, meta: newMeta, ls: lsRes, hakimi: hakimiCommit, gatewaySynced: gwSync.updated };
 }
 
 function tryTermuxWakeLock(enable) {

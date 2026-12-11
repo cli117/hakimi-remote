@@ -21,7 +21,10 @@ import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.net.HttpURLConnection
+import java.net.InetAddress
+import java.net.ServerSocket
 import java.net.URL
+import java.security.SecureRandom
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -215,6 +218,12 @@ class SshTunnelService : Service() {
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
+        try {
+            if (ConfigStore(this).load().assistEdgeGestureEnabled && !AssistEdgeGestureService.isRunning) {
+                AssistEdgeGestureService.start(this, showHint = false)
+            }
+        } catch (_: Throwable) {
+        }
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -287,14 +296,14 @@ class SshTunnelService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
         val notifTitle = if (snap.connectionMode == ConfigStore.MODE_LOCAL) {
-            "哈基米本机引擎运行中"
+            "哈基米 · 本机引擎"
         } else {
-            "哈基米远程 SSH 隧道"
+            "哈基米 · 远程隧道"
         }
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle(notifTitle)
             .setContentText(contentText)
-            .setSmallIcon(R.drawable.ic_hakimi_launcher)
+            .setSmallIcon(R.drawable.ic_hakimi_stat)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setContentIntent(openPending)
@@ -500,32 +509,53 @@ class SshTunnelService : Service() {
             logLine = "启动平板本机模式 (port=$port, workspace=$workspaceDir)"
         )
         try {
+            val bundled = loadBundledGateway()
             var health = probeGatewayHealth(port)
             val alreadyLive = health != null &&
                 health.optString("mode", "") == "local" &&
                 health.optBoolean("hubAlive", false)
+            val needsGatewaySync = bundled != null && (
+                health == null ||
+                    health.optString("gatewayHash", "").isBlank() ||
+                    health.optString("gatewayHash", "") != bundled.second
+                )
 
-            if (!alreadyLive) {
-                publish(
-                    phase = TunnelPhase.CONNECTING,
-                    connectionMode = ConfigStore.MODE_LOCAL,
-                    message = "本机引擎未运行，正在通过 Termux 后台启动…",
-                    logLine = "触发 Termux 后台拉起 $TERMUX_LOCAL_START_SCRIPT"
-                )
-                val (triggered, reason) = triggerTermuxLocalCommand(
-                    this,
-                    TERMUX_LOCAL_START_SCRIPT,
-                    arrayOf(port.toString(), workspaceDir)
-                )
-                if (!triggered) {
-                    publish(logLine = "提示：未能自动拉起 Termux（$reason），继续探测本机端口…")
+            if (!alreadyLive || needsGatewaySync) {
+                val synced = if (needsGatewaySync) {
+                    publish(
+                        phase = TunnelPhase.CONNECTING,
+                        connectionMode = ConfigStore.MODE_LOCAL,
+                        message = "正在同步最新版内置网关到平板本机…",
+                        logLine = "检测到本机网关版本差异，自动同步内置 gateway.js (${bundled.second.take(10)})"
+                    )
+                    syncBundledLocalGatewayAndStart(port, workspaceDir, bundled.first)
+                } else {
+                    false
+                }
+
+                if (!synced) {
+                    publish(
+                        phase = TunnelPhase.CONNECTING,
+                        connectionMode = ConfigStore.MODE_LOCAL,
+                        message = "本机引擎未运行，正在通过 Termux 后台启动…",
+                        logLine = "触发 Termux 后台拉起 $TERMUX_LOCAL_START_SCRIPT"
+                    )
+                    val (triggered, reason) = triggerTermuxLocalCommand(
+                        this,
+                        TERMUX_LOCAL_START_SCRIPT,
+                        arrayOf(port.toString(), workspaceDir)
+                    )
+                    if (!triggered) {
+                        publish(logLine = "提示：未能自动拉起 Termux（$reason），继续探测本机端口…")
+                    }
                 }
                 for (attempt in 1..30) {
-                    Thread.sleep(700)
+                    Thread.sleep(650)
                     val probe = probeGatewayHealth(port)
                     if (probe != null) {
                         health = probe
-                        if (probe.optBoolean("hubAlive", false)) break
+                        val hashMatches = bundled == null || probe.optString("gatewayHash", "") == bundled.second
+                        if (probe.optBoolean("hubAlive", false) && (!synced || hashMatches)) break
                     }
                 }
             }
@@ -562,6 +592,87 @@ class SshTunnelService : Service() {
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
         }
+    }
+
+    private fun syncBundledLocalGatewayAndStart(
+        port: Int,
+        workspaceDir: String,
+        gatewayBytes: ByteArray
+    ): Boolean {
+        if (!isTermuxInstalled(this) || !hasTermuxRunCommandPermission(this)) return false
+        val tokenBytes = ByteArray(16)
+        SecureRandom().nextBytes(tokenBytes)
+        val token = tokenBytes.joinToString("") { "%02x".format(it) }
+        val server = try {
+            ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).apply {
+                soTimeout = 10_000
+            }
+        } catch (_: Throwable) {
+            return false
+        }
+        val syncPort = server.localPort
+        val serveThread = Thread {
+            try {
+                server.accept().use { sock ->
+                    sock.soTimeout = 4_000
+                    val reader = BufferedReader(InputStreamReader(sock.getInputStream(), Charsets.UTF_8))
+                    val reqLine = reader.readLine().orEmpty()
+                    val out = sock.getOutputStream()
+                    if (reqLine.startsWith("GET /$token ")) {
+                        val header = "HTTP/1.1 200 OK\r\n" +
+                            "Content-Type: application/javascript; charset=utf-8\r\n" +
+                            "Content-Length: ${gatewayBytes.size}\r\n" +
+                            "Connection: close\r\n\r\n"
+                        out.write(header.toByteArray(Charsets.UTF_8))
+                        out.write(gatewayBytes)
+                    } else {
+                        out.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n".toByteArray(Charsets.UTF_8))
+                    }
+                    out.flush()
+                }
+            } catch (_: Throwable) {
+            } finally {
+                try {
+                    server.close()
+                } catch (_: Throwable) {
+                }
+            }
+        }
+        serveThread.isDaemon = true
+        serveThread.start()
+
+        val bashScript = """
+            set -e
+            export PREFIX=/data/data/com.termux/files/usr
+            export HOME=/data/data/com.termux/files/home
+            export PATH="${'$'}PREFIX/bin:${'$'}PATH"
+            mkdir -p "${'$'}HOME/.hakimi-local"
+            curl -fsSL "http://127.0.0.1:$syncPort/$token" -o "${'$'}HOME/.hakimi-local/gateway.js.tmp"
+            mv -f "${'$'}HOME/.hakimi-local/gateway.js.tmp" "${'$'}HOME/.hakimi-local/gateway.js"
+            for d in /proc/[0-9]*; do
+              p="${'$'}{d#/proc/}"
+              [ "${'$'}p" = "${'$'}${'$'}" ] && continue
+              if grep -qa "node" "${'$'}d/cmdline" 2>/dev/null && grep -qa "hakimi-local/gateway.js" "${'$'}d/cmdline" 2>/dev/null; then
+                kill -9 "${'$'}p" 2>/dev/null || true
+              fi
+            done
+            sleep 0.25
+            exec bash "${'$'}HOME/.hakimi-local/start.sh" "${'$'}1" "${'$'}2"
+        """.trimIndent()
+        val (ok, reason) = triggerTermuxLocalCommand(
+            this,
+            "/data/data/com.termux/files/usr/bin/bash",
+            arrayOf("-c", bashScript, "hakimi-sync", port.toString(), workspaceDir)
+        )
+        if (!ok) {
+            try {
+                server.close()
+            } catch (_: Throwable) {
+            }
+            publish(logLine = "同步内置本机网关失败（$reason），回退常规启动")
+            return false
+        }
+        return true
     }
 
     private fun startLocalWatchdog(port: Int) {

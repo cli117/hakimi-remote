@@ -35,6 +35,7 @@ class WebWorkspaceActivity : AppCompatActivity() {
 
     companion object {
         const val EXTRA_PORT = "extra_local_port"
+        const val EXTRA_CASCADE_ID = "extra_cascade_id"
     }
 
     private lateinit var rootWorkspace: View
@@ -124,7 +125,13 @@ class WebWorkspaceActivity : AppCompatActivity() {
         }
         configureWebView()
         applyZoomPreset(store.load().zoomPreset, reload = false)
-        webView.loadUrl("http://127.0.0.1:$localPort/")
+        val initialCascadeId = intent.getStringExtra(EXTRA_CASCADE_ID)?.trim().orEmpty()
+        val initialUrl = if (initialCascadeId.isNotEmpty()) {
+            "http://127.0.0.1:$localPort/c/$initialCascadeId"
+        } else {
+            "http://127.0.0.1:$localPort/"
+        }
+        webView.loadUrl(initialUrl)
 
         val fab = findViewById<TextView>(R.id.fabMenu)
         var dY = 0f
@@ -169,9 +176,15 @@ class WebWorkspaceActivity : AppCompatActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         val newPort = intent.getIntExtra(EXTRA_PORT, SshTunnelService.snapshot.localPort)
-        if (newPort > 0 && newPort != localPort) {
+        val cascadeId = intent.getStringExtra(EXTRA_CASCADE_ID)?.trim().orEmpty()
+        if (newPort > 0 && (newPort != localPort || cascadeId.isNotEmpty())) {
             localPort = newPort
-            webView.loadUrl("http://127.0.0.1:$localPort/")
+            val targetUrl = if (cascadeId.isNotEmpty()) {
+                "http://127.0.0.1:$localPort/c/$cascadeId"
+            } else {
+                "http://127.0.0.1:$localPort/"
+            }
+            webView.loadUrl(targetUrl)
         }
     }
 

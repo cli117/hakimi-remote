@@ -548,3 +548,165 @@ test('local mode gateway discovers ls_*.json, streams code-block-run + open-url 
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test('assistant overlay APIs (assist-ask, assist-poll, assist-cancel) select audio-capable model and relay multimodal media', async () => {
+  // 1. Unit check selectAssistantModel & summarizeAssistTrajectory
+  const mockStatus = {
+    userStatus: {
+      cascadeModelConfigData: {
+        defaultOverrideModelConfig: { modelOrAlias: { model: 'MODEL_CLAUDE_NO_AUDIO' } },
+        clientModelConfigs: [
+          { label: 'Claude Opus 5.5 (High)', modelOrAlias: { model: 'MODEL_CLAUDE_NO_AUDIO' }, supportedMimeTypes: { 'image/jpeg': true } },
+          { label: 'Gemini 4 Hydrogen (High)', modelOrAlias: { model: 'MODEL_HYDROGEN_HIGH' }, supportedMimeTypes: { 'image/jpeg': true, 'audio/mp4': true } },
+          { label: 'Gemini 4 Hydrogen (Low)', modelOrAlias: { model: 'MODEL_HYDROGEN_LOW' }, supportedMimeTypes: { 'image/jpeg': true, 'audio/mp4': true } },
+          { label: 'Gemini 4 Neon (Medium)', modelOrAlias: { model: 'MODEL_GEMINI_MED' }, supportedMimeTypes: { 'image/jpeg': true, 'audio/mp4': true } },
+        ],
+      },
+    },
+  };
+  assert.equal(gwMod.selectAssistantModel(mockStatus, false).model, 'MODEL_CLAUDE_NO_AUDIO');
+  assert.equal(gwMod.selectAssistantModel(mockStatus, true).model, 'MODEL_HYDROGEN_LOW');
+  assert.equal(gwMod.selectAssistantModel(mockStatus, true, 'MODEL_HYDROGEN_HIGH').model, 'MODEL_HYDROGEN_HIGH');
+  const catalog = gwMod.extractAssistantModelFamilies(mockStatus);
+  const hydro = catalog.families.find((f) => f.shortName === 'Hydrogen');
+  assert.ok(hydro);
+  assert.deepEqual(hydro.efforts.map((e) => e.effort), ['Low', 'High']);
+
+  const sumRunning = gwMod.summarizeAssistTrajectory({
+    status: 'CASCADE_RUN_STATUS_RUNNING',
+    numTotalSteps: 2,
+    trajectory: {
+      steps: [
+        { type: 'CORTEX_STEP_TYPE_USER_INPUT' },
+        { type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE', plannerResponse: { thinking: 'checking...', toolCalls: [{ name: 'run_command' }] } },
+      ],
+    },
+  }, 1);
+  assert.equal(sumRunning.running, true);
+  assert.match(sumRunning.activityText, /执行命令/);
+
+  // 2. End-to-end HTTP test via mock Hub
+  let capturedSend = null;
+  let canceledId = '';
+  let deletedId = '';
+  const mockHub = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (c) => { body += c.toString('utf8'); });
+    req.on('end', () => {
+      const parsed = body ? JSON.parse(body) : {};
+      if (req.url === '/healthz') {
+        res.writeHead(200); return res.end('ok');
+      }
+      if (req.url.endsWith('/GetUserStatus')) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify(mockStatus));
+      }
+      if (req.url.endsWith('/StartCascade')) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ cascadeId: 'assist-cid-001' }));
+      }
+      if (req.url.endsWith('/SendUserCascadeMessage')) {
+        capturedSend = parsed;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        return res.end('{}');
+      }
+      if (req.url.endsWith('/GetCascadeTrajectory')) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({
+          status: 'CASCADE_RUN_STATUS_IDLE',
+          numTotalSteps: 2,
+          trajectory: {
+            steps: [
+              { type: 'CORTEX_STEP_TYPE_USER_INPUT' },
+              { type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE', plannerResponse: { response: '已帮你把亮度调低到 30%。' } },
+            ],
+          },
+        }));
+      }
+      if (req.url.endsWith('/CancelCascadeInvocation')) {
+        canceledId = parsed.cascadeId;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        return res.end('{}');
+      }
+      if (req.url.endsWith('/DeleteCascadeTrajectory')) {
+        deletedId = parsed.cascadeId;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        return res.end('{}');
+      }
+      res.writeHead(404); res.end();
+    });
+  });
+  await new Promise((r) => mockHub.listen(0, '127.0.0.1', r));
+  const hubPort = mockHub.address().port;
+
+  const gw = gwMod.createCompanionGatewayServer({
+    mode: 'local',
+    resolveHub: async () => ({ pid: process.pid, httpPort: hubPort, httpsPort: hubPort + 1, lsVersion: '2.39.0', csrfToken: 'tok-assist' }),
+  });
+  try {
+    const addr = await gw.listen(0);
+    const modelsRes = JSON.parse((await fetchRaw(addr.port, '/__hakimi__/api/assist-models', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+    })).body);
+    assert.equal(modelsRes.ok, true);
+    assert.ok(modelsRes.families.some((f) => f.shortName === 'Hydrogen'));
+
+    const askRes = JSON.parse((await fetchRaw(addr.port, '/__hakimi__/api/assist-ask', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        modelId: 'MODEL_HYDROGEN_HIGH',
+        audioBase64: Buffer.from('FAKE_AAC_AUDIO').toString('base64'),
+        audioMimeType: 'audio/mp4',
+        imageBase64: Buffer.from('FAKE_JPEG_IMG').toString('base64'),
+        imageMimeType: 'image/jpeg',
+      }),
+    })).body);
+    assert.equal(askRes.ok, true);
+    assert.equal(askRes.cascadeId, 'assist-cid-001');
+    assert.equal(askRes.attachedAudio, true);
+    assert.equal(askRes.attachedScreen, true);
+    assert.equal(capturedSend.cascadeConfig.plannerConfig.planModel, 'MODEL_HYDROGEN_HIGH');
+    assert.equal(capturedSend.media.length, 2);
+    assert.equal(capturedSend.media[0].mimeType, 'image/jpeg');
+    assert.equal(capturedSend.media[1].mimeType, 'audio/mp4');
+
+    const pollRes = JSON.parse((await fetchRaw(addr.port, '/__hakimi__/api/assist-poll', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ cascadeId: 'assist-cid-001', afterStepIndex: 0 }),
+    })).body);
+    assert.equal(pollRes.ok, true);
+    assert.equal(pollRes.running, false);
+    assert.equal(pollRes.replyText, '已帮你把亮度调低到 30%。');
+
+    const cancelRes = JSON.parse((await fetchRaw(addr.port, '/__hakimi__/api/assist-cancel', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ cascadeId: 'assist-cid-001' }),
+    })).body);
+    assert.equal(cancelRes.ok, true);
+    assert.equal(canceledId, 'assist-cid-001');
+
+    const keepRes = JSON.parse((await fetchRaw(addr.port, '/__hakimi__/api/assist-keep', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ cascadeId: 'assist-cid-001' }),
+    })).body);
+    assert.equal(keepRes.ok, true);
+
+    const cleanupRes = JSON.parse((await fetchRaw(addr.port, '/__hakimi__/api/assist-cleanup', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ cascadeId: 'assist-cid-001' }),
+    })).body);
+    assert.equal(cleanupRes.ok, true);
+    assert.equal(cleanupRes.deleted, true);
+    assert.equal(deletedId, 'assist-cid-001');
+  } finally {
+    await gw.close();
+    await new Promise((r) => mockHub.close(r));
+  }
+});

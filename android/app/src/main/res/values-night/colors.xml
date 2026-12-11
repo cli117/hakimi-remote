@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Apple iOS / iPadOS Dark Mode Semantic Palette -->
+    <color name="apple_canvas">#000000</color>
+    <color name="apple_card">#1C1C1E</color>
+    <color name="apple_card_stroke">#18FFFFFF</color>
+    <color name="apple_surface_subtle">#2C2C2E</color>
+    <color name="apple_segment_track">#1C1C1E</color>
+    <color name="apple_segment_active">#3A3A3C</color>
+    <color name="apple_separator">#38383A</color>
+
+    <color name="apple_label">#FFFFFF</color>
+    <color name="apple_label_secondary">#8E8E93</color>
+    <color name="apple_label_tertiary">#636366</color>
+
+    <color name="apple_blue">#0A84FF</color>
+    <color name="apple_blue_soft">#260A84FF</color>
+    <color name="apple_green">#30D158</color>
+    <color name="apple_red">#FF453A</color>
+    <color name="apple_red_soft">#26FF453A</color>
+    <color name="apple_orange">#FF9F0A</color>
+    <color name="apple_indigo">#5E5CE6</color>
+    <color name="apple_teal">#40C8E0</color>
+    <color name="apple_gray_badge">#636366</color>
+
+    <color name="apple_switch_track_off">#39393D</color>
+
+    <!-- Liquid Glass Compact Floating Assistant (Dark Mode) -->
+    <color name="glass_blur_fill">#B81E1E22</color>
+    <color name="glass_blur_rim">#38FFFFFF</color>
+    <color name="glass_fallback_fill">#F01C1C1E</color>
+    <color name="glass_fallback_rim">#26FFFFFF</color>
+    <color name="glass_active_fill">#C81E1E22</color>
+    <color name="glass_pill_fill">#24FFFFFF</color>
+    <color name="glass_pill_rim">#1EFFFFFF</color>
+    <color name="glass_inset_fill">#18FFFFFF</color>
+    <color name="glass_mic_idle_fill">#22FFFFFF</color>
+    <color name="glass_mic_idle_icon">#FFFFFF</color>
+    <color name="glass_divider">#24FFFFFF</color>
+</resources>

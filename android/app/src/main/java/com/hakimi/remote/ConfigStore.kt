@@ -21,6 +21,12 @@ data class TunnelConfig(
     val passphrase: String = "",
     val zoomPreset: Int = 0,
     val hideStatusBar: Boolean = true,
+    val assistAutoListen: Boolean = true,
+    val assistTtsEnabled: Boolean = true,
+    val assistIncludeScreen: Boolean = true,
+    val assistEdgeGestureEnabled: Boolean = false,
+    val assistModelId: String = "",
+    val assistModelLabel: String = "",
     val updateRepo: String = BuildConfig.DEFAULT_UPDATE_REPO
 ) {
     fun isLocalMode(): Boolean = connectionMode == ConfigStore.MODE_LOCAL
@@ -68,6 +74,12 @@ class ConfigStore(context: Context) {
         passphrase = prefs.getString("passphrase", "") ?: "",
         zoomPreset = prefs.getInt("zoomPreset", 0),
         hideStatusBar = prefs.getBoolean("hideStatusBar", true),
+        assistAutoListen = prefs.getBoolean("assistAutoListen", true),
+        assistTtsEnabled = prefs.getBoolean("assistTtsEnabled", true),
+        assistIncludeScreen = prefs.getBoolean("assistIncludeScreen", true),
+        assistEdgeGestureEnabled = prefs.getBoolean("assistEdgeGestureEnabled", false),
+        assistModelId = prefs.getString("assistModelId", "") ?: "",
+        assistModelLabel = prefs.getString("assistModelLabel", "") ?: "",
         updateRepo = prefs.getString("updateRepo", BuildConfig.DEFAULT_UPDATE_REPO)
             ?.trim()
             .takeUnless { it.isNullOrEmpty() }
@@ -94,6 +106,12 @@ class ConfigStore(context: Context) {
             .putString("passphrase", cfg.passphrase)
             .putInt("zoomPreset", cfg.zoomPreset.coerceIn(0, 2))
             .putBoolean("hideStatusBar", cfg.hideStatusBar)
+            .putBoolean("assistAutoListen", cfg.assistAutoListen)
+            .putBoolean("assistTtsEnabled", cfg.assistTtsEnabled)
+            .putBoolean("assistIncludeScreen", cfg.assistIncludeScreen)
+            .putBoolean("assistEdgeGestureEnabled", cfg.assistEdgeGestureEnabled)
+            .putString("assistModelId", cfg.assistModelId.trim())
+            .putString("assistModelLabel", cfg.assistModelLabel.trim())
             .putString("updateRepo", cfg.updateRepo.trim().ifEmpty { BuildConfig.DEFAULT_UPDATE_REPO })
             .apply()
     }
@@ -113,6 +131,24 @@ class ConfigStore(context: Context) {
 
     fun saveHideStatusBar(hide: Boolean) {
         prefs.edit().putBoolean("hideStatusBar", hide).apply()
+    }
+
+    fun saveAssistPrefs(
+        autoListen: Boolean? = null,
+        ttsEnabled: Boolean? = null,
+        includeScreen: Boolean? = null,
+        edgeGestureEnabled: Boolean? = null,
+        modelId: String? = null,
+        modelLabel: String? = null
+    ) {
+        val editor = prefs.edit()
+        if (autoListen != null) editor.putBoolean("assistAutoListen", autoListen)
+        if (ttsEnabled != null) editor.putBoolean("assistTtsEnabled", ttsEnabled)
+        if (includeScreen != null) editor.putBoolean("assistIncludeScreen", includeScreen)
+        if (edgeGestureEnabled != null) editor.putBoolean("assistEdgeGestureEnabled", edgeGestureEnabled)
+        if (modelId != null) editor.putString("assistModelId", modelId.trim())
+        if (modelLabel != null) editor.putString("assistModelLabel", modelLabel.trim())
+        editor.apply()
     }
 
     fun importJson(rawJson: String): TunnelConfig {

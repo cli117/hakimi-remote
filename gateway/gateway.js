@@ -22,11 +22,12 @@ const net = require('net');
 const crypto = require('crypto');
 const { execFileSync, spawn } = require('child_process');
 
-const GATEWAY_VERSION = '1.1.0';
+const GATEWAY_VERSION = '1.2.0';
 const DEFAULT_GATEWAY_PORT = 18080;
 const DEFAULT_HAKIMI_ASAR = '/Applications/哈基米.app/Contents/Resources/app.asar';
 const HUB_CACHE_TTL_MS = 5000;
 const MAX_API_BODY_BYTES = 1024 * 1024;
+const MAX_ASSIST_BODY_BYTES = 8 * 1024 * 1024;
 const CODE_RUN_TIMEOUT_MS = 120000;
 const OFFICIAL_ANTIGRAVITY_NAMES = new Set(['antigravity.app', 'antigravity.app.orig']);
 
@@ -517,19 +518,21 @@ async function mintBootstrapTokenForHub(hub) {
   }
 }
 
-async function callHubRpc(hub, method, body = {}) {
+async function callHubServiceRpc(hub, servicePrefix, method, body = {}) {
   if (!hub || !hub.httpPort || !hub.csrfToken) {
-    throw new Error('目标 Mac 哈基米服务尚未就绪');
+    throw new Error('目标哈基米服务尚未就绪');
   }
+  const cleanPrefix = String(servicePrefix || '/exa.language_server_pb.LanguageServerService').replace(/\/+$/, '');
   const res = await httpRequestLocal(
     hub.httpPort,
-    `/exa.language_server_pb.LanguageServerService/${method}`,
+    `${cleanPrefix}/${method}`,
     {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         'Connect-Protocol-Version': '1',
         'x-codeium-csrf-token': hub.csrfToken,
+        'x-antigravity-csrf-token': hub.csrfToken,
       },
       body: body || {},
       timeoutMs: 20000,
@@ -541,13 +544,54 @@ async function callHubRpc(hub, method, body = {}) {
   return JSON.parse(res.body || '{}');
 }
 
-function readJsonBody(req) {
+async function callHubRpc(hub, method, body = {}) {
+  return callHubServiceRpc(hub, '/exa.language_server_pb.LanguageServerService', method, body);
+}
+
+function captureLocalAndroidScreen() {
+  try {
+    const prefix = process.env.PREFIX || '/data/data/com.termux/files/usr';
+    const adbBin = fs.existsSync(path.join(prefix, 'bin', 'adb')) ? path.join(prefix, 'bin', 'adb') : 'adb';
+    const pngBuf = execFileSync(adbBin, ['-s', '127.0.0.1:5555', 'exec-out', 'screencap', '-p'], {
+      timeout: 3500,
+      maxBuffer: 6 * 1024 * 1024,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    if (Buffer.isBuffer(pngBuf) && pngBuf.length > 512 && pngBuf[0] === 0x89 && pngBuf[1] === 0x50) {
+      return {
+        imageBase64: pngBuf.toString('base64'),
+        imageMimeType: 'image/png',
+      };
+    }
+  } catch {}
+  return null;
+}
+
+async function deleteAssistantCascade(hub, cascadeId) {
+  if (!hub || !cascadeId) return false;
+  try {
+    await callHubRpc(hub, 'CancelCascadeInvocation', { cascadeId });
+  } catch {}
+  try {
+    await callHubRpc(hub, 'DeleteCascadeTrajectory', { cascadeId });
+    return true;
+  } catch {}
+  for (const svc of ['/product.v1.ConversationService', '/jetski.product.v1.ConversationService']) {
+    try {
+      await callHubServiceRpc(hub, svc, 'DeleteConversation', { conversationId: cascadeId });
+      return true;
+    } catch {}
+  }
+  return false;
+}
+
+function readJsonBody(req, maxBytes = MAX_API_BODY_BYTES) {
   return new Promise((resolve, reject) => {
     let raw = '';
     let size = 0;
     req.on('data', (chunk) => {
       size += chunk.length;
-      if (size > MAX_API_BODY_BYTES) {
+      if (size > maxBytes) {
         reject(new Error('Request body too large'));
         req.destroy();
         return;
@@ -564,6 +608,156 @@ function readJsonBody(req) {
     });
     req.on('error', reject);
   });
+}
+
+function parseModelLabelParts(label) {
+  const raw = String(label || '').trim();
+  const m = raw.match(/^(.*?)\s*\(([^()]+)\)\s*$/);
+  const family = m ? m[1].trim() : raw;
+  const effort = m ? m[2].trim() : 'Default';
+  const shortName = family
+    .replace(/^Gemini\s+\d+(?:\.\d+)?\s+/i, '')
+    .replace(/^Claude\s+/i, 'Claude ')
+    .trim() || family;
+  return { family, shortName, effort };
+}
+
+function effortSortRank(effort) {
+  const k = String(effort || '').toLowerCase();
+  if (k === 'low' || k === 'minimal') return 1;
+  if (k === 'medium' || k === 'med') return 2;
+  if (k === 'high') return 3;
+  if (k === 'xhigh' || k === 'extra high' || k === 'max') return 4;
+  return 5;
+}
+
+function extractAssistantModelFamilies(userStatusRes) {
+  const data = userStatusRes?.userStatus?.cascadeModelConfigData;
+  const models = Array.isArray(data?.clientModelConfigs) ? data.clientModelConfigs : [];
+  const defaultModelId = String(data?.defaultOverrideModelConfig?.modelOrAlias?.model || '').trim();
+  const familyMap = new Map();
+
+  for (const m of models) {
+    const modelId = String(m?.modelOrAlias?.model || '').trim();
+    const label = String(m?.label || '').trim();
+    if (!modelId || !label) continue;
+    // Skip internal orchestrator meta-models from the quick picker unless nothing else exists
+    if (/^Orchestrator\b/i.test(label) && models.length > 3) continue;
+    const { family, shortName, effort } = parseModelLabelParts(label);
+    const supportsAudio = Boolean(m?.supportedMimeTypes?.['audio/mp4'] || m?.supportedMimeTypes?.['audio/m4a']);
+    const supportsImage = Boolean(m?.supportedMimeTypes?.['image/jpeg'] || m?.supportedMimeTypes?.['image/png']);
+    if (!familyMap.has(family)) {
+      familyMap.set(family, { name: family, shortName, supportsAudio: false, efforts: [] });
+    }
+    const entry = familyMap.get(family);
+    if (supportsAudio) entry.supportsAudio = true;
+    entry.efforts.push({ effort, modelId, label, supportsAudio, supportsImage });
+  }
+
+  const families = [];
+  for (const f of familyMap.values()) {
+    f.efforts.sort((a, b) => effortSortRank(a.effort) - effortSortRank(b.effort));
+    families.push(f);
+  }
+  return { defaultModelId, families };
+}
+
+function selectAssistantModel(userStatusRes, needsAudio, requestedModelId = '') {
+  const data = userStatusRes?.userStatus?.cascadeModelConfigData;
+  const models = Array.isArray(data?.clientModelConfigs) ? data.clientModelConfigs : [];
+  const defaultModel = String(data?.defaultOverrideModelConfig?.modelOrAlias?.model || '').trim();
+  const supportsAudio = (m) => Boolean(m?.supportedMimeTypes?.['audio/mp4'] || m?.supportedMimeTypes?.['audio/m4a']);
+  const reqId = String(requestedModelId || '').trim();
+
+  if (reqId) {
+    const reqCfg = models.find((m) => m?.modelOrAlias?.model === reqId);
+    if (reqCfg) {
+      if (!needsAudio || supportsAudio(reqCfg)) {
+        return { model: reqId, label: String(reqCfg.label || '') };
+      }
+      // Requested model does not support raw audio (e.g. Claude); fall back gracefully to audio-capable model
+      const audioModels = models.filter(supportsAudio);
+      const fallback = audioModels.find((m) => /medium|high/i.test(String(m?.label || ''))) || audioModels[0];
+      if (fallback) {
+        return {
+          model: String(fallback.modelOrAlias?.model || '').trim(),
+          label: String(fallback.label || ''),
+          fallbackNote: `${reqCfg.label} 暂不支持原声直传，已自动使用 ${fallback.label}`,
+        };
+      }
+    } else if (!needsAudio) {
+      return { model: reqId, label: '' };
+    }
+  }
+
+  if (!needsAudio) {
+    const defCfg = defaultModel ? models.find((m) => m?.modelOrAlias?.model === defaultModel) : models[0];
+    return { model: defaultModel || String(models[0]?.modelOrAlias?.model || '').trim(), label: String(defCfg?.label || '') };
+  }
+  const defCfg = defaultModel ? models.find((m) => m?.modelOrAlias?.model === defaultModel) : null;
+  if (defCfg && supportsAudio(defCfg)) {
+    return { model: defaultModel, label: String(defCfg.label || '') };
+  }
+  const audioModels = models.filter(supportsAudio);
+  const preferred =
+    audioModels.find((m) => /medium|low/i.test(String(m?.label || ''))) ||
+    audioModels[0] ||
+    null;
+  if (preferred) {
+    return { model: String(preferred.modelOrAlias?.model || '').trim(), label: String(preferred.label || '') };
+  }
+  return { model: defaultModel, label: '' };
+}
+
+function summarizeAssistTrajectory(trajRes, afterStepIndex = 0) {
+  const status = String(trajRes?.status || '');
+  const running = status === 'CASCADE_RUN_STATUS_RUNNING';
+  const waitingForUser = status === 'CASCADE_RUN_STATUS_WAITING_FOR_USER';
+  const steps = Array.isArray(trajRes?.trajectory?.steps) ? trajRes.trajectory.steps : [];
+  const totalSteps = Math.max(steps.length, Number(trajRes?.numTotalSteps || 0));
+  const sliceStart = Math.max(0, Number(afterStepIndex || 0));
+  const recent = steps.slice(sliceStart);
+
+  let replyText = '';
+  let lastToolName = '';
+  let hasThinking = false;
+  for (const st of recent) {
+    if (!st || typeof st !== 'object') continue;
+    if (st.type === 'CORTEX_STEP_TYPE_PLANNER_RESPONSE' && st.plannerResponse) {
+      const pr = st.plannerResponse;
+      const candidate = String(pr.modifiedResponse || pr.response || '').trim();
+      if (candidate) replyText = candidate;
+      if (pr.thinking) hasThinking = true;
+      if (Array.isArray(pr.toolCalls) && pr.toolCalls.length) {
+        const lastCall = pr.toolCalls[pr.toolCalls.length - 1];
+        if (lastCall?.name) lastToolName = String(lastCall.name);
+      }
+    } else if (st.type === 'CORTEX_STEP_TYPE_RUN_COMMAND') {
+      lastToolName = 'run_command';
+    }
+  }
+
+  let activityText = '';
+  if (running) {
+    if (replyText) activityText = '正在输出回复…';
+    else if (lastToolName === 'run_command') activityText = '正在本机执行命令…';
+    else if (lastToolName) activityText = `正在调用工具 (${lastToolName})…`;
+    else if (hasThinking) activityText = '正在深度思考…';
+    else activityText = '哈基米正在处理…';
+  } else if (waitingForUser) {
+    activityText = '等待你的确认（点「展开」查看）';
+  } else if (status === 'CASCADE_RUN_STATUS_IDLE') {
+    activityText = '已完成';
+  }
+
+  return {
+    status,
+    running,
+    waitingForUser,
+    replyText,
+    activityText,
+    stepCount: totalSteps,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -815,6 +1009,7 @@ function createCompanionGatewayServer(options = {}) {
 
   let cachedHub = null;
   let cachedHubAt = 0;
+  const ephemeralAssistCascades = new Set();
   const mobileCss = buildCompanionMobileCss();
   const sseClients = new Set();
   const activeRuns = new Map();
@@ -1021,7 +1216,7 @@ function createCompanionGatewayServer(options = {}) {
     const fallbackHint = isLocal
       ? '本机 language_server 正在启动或未就绪，请稍候点击下方重试。'
       : '请先确认目标 Mac 上已打开 哈基米.app，然后点下方重试。';
-    const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/><title>哈基米伴侣网关</title><style>body{font-family:-apple-system,BlinkMacSystemFont,sans-serif;background:#0f172a;color:#e2e8f0;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:20px;box-sizing:border-box}.card{max-width:420px;background:#1e293b;border:1px solid #334155;border-radius:16px;padding:24px}h1{margin:0 0 12px;font-size:18px;color:#fff}p{margin:0 0 14px;font-size:14px;line-height:1.6;color:#94a3b8}button{background:#3b82f6;color:#fff;border:0;border-radius:10px;padding:10px 18px;font-size:14px;font-weight:600;cursor:pointer}</style></head><body><div class="card"><h1>${title}</h1><p>${String(detail || fallbackHint).replace(/[<>&]/g, '')}</p><button onclick="location.reload()">重新连接</button></div></body></html>`;
+    const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/><title>哈基米</title><style>:root{color-scheme:light dark}body{font-family:-apple-system,BlinkMacSystemFont,sans-serif;background:#f2f2f7;color:#1c1c1e;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:20px;box-sizing:border-box}.card{max-width:400px;width:100%;background:#fff;border-radius:20px;padding:24px;box-shadow:0 8px 30px rgba(0,0,0,.06)}h1{margin:0 0 10px;font-size:18px;font-weight:600}p{margin:0 0 18px;font-size:14px;line-height:1.55;color:#6e6e73}button{background:#007aff;color:#fff;border:0;border-radius:12px;padding:11px 20px;font-size:14px;font-weight:600;cursor:pointer}@media(prefers-color-scheme:dark){body{background:#000;color:#fff}.card{background:#1c1c1e;box-shadow:none}p{color:#8e8e93}button{background:#0a84ff}}</style></head><body><div class="card"><h1>${title}</h1><p>${String(detail || fallbackHint).replace(/[<>&]/g, '')}</p><button onclick="location.reload()">重新连接</button></div></body></html>`;
     res.writeHead(503, {
       'Content-Type': 'text/html; charset=utf-8',
       'Cache-Control': 'no-store',
@@ -1036,12 +1231,169 @@ function createCompanionGatewayServer(options = {}) {
     }
     let body;
     try {
-      body = await readJsonBody(req);
+      const limit = apiName === 'assist-ask' ? MAX_ASSIST_BODY_BYTES : MAX_API_BODY_BYTES;
+      body = await readJsonBody(req, limit);
     } catch (e) {
       return sendJson(res, 400, { ok: false, error: e.message });
     }
 
     try {
+      // Assistant overlay endpoints work without needing ASAR/payload modules loaded first
+      if (apiName === 'assist-capture') {
+        if (!isLocal) {
+          return sendJson(res, 200, { ok: false, error: '仅本机模式支持 ADB 截屏回退' });
+        }
+        const captured = captureLocalAndroidScreen();
+        if (!captured) {
+          return sendJson(res, 200, { ok: false, error: '未能截取当前屏幕' });
+        }
+        return sendJson(res, 200, { ok: true, ...captured });
+      }
+
+      if (apiName === 'assist-models') {
+        const hub = (await getActiveHub(false)) || (await getActiveHub(true));
+        if (!hub) {
+          return sendJson(res, 503, { ok: false, error: isLocal ? '平板本机哈基米引擎尚未启动' : '远端哈基米服务未运行' });
+        }
+        const us = await callHubRpc(hub, 'GetUserStatus', {});
+        const catalog = extractAssistantModelFamilies(us);
+        return sendJson(res, 200, { ok: true, ...catalog });
+      }
+
+      if (apiName === 'assist-ask') {
+        const hub = (await getActiveHub(false)) || (await getActiveHub(true));
+        if (!hub) {
+          return sendJson(res, 503, { ok: false, error: isLocal ? '平板本机哈基米引擎尚未启动' : '远端哈基米服务未运行' });
+        }
+        const text = String(body?.text || '').trim();
+        const audioBase64 = typeof body?.audioBase64 === 'string' ? body.audioBase64.trim() : '';
+        const audioMimeType = String(body?.audioMimeType || 'audio/mp4').trim();
+        let imageBase64 = typeof body?.imageBase64 === 'string' ? body.imageBase64.trim() : '';
+        let imageMimeType = String(body?.imageMimeType || 'image/jpeg').trim();
+
+        // Optional local ADB screen capture fallback when invoked without OS screenshot
+        if (!imageBase64 && isLocal && body?.captureLocalScreen === true) {
+          const captured = captureLocalAndroidScreen();
+          if (captured) {
+            imageBase64 = captured.imageBase64;
+            imageMimeType = captured.imageMimeType;
+          }
+        }
+
+        const media = [];
+        if (imageBase64) {
+          media.push({ mimeType: imageMimeType, inlineData: imageBase64 });
+        }
+        if (audioBase64) {
+          media.push({ mimeType: audioMimeType, inlineData: audioBase64 });
+        }
+        if (!text && media.length === 0) {
+          return sendJson(res, 400, { ok: false, error: '请输入问题或录制语音' });
+        }
+
+        let chosen = { model: '', label: '', fallbackNote: '' };
+        const requestedModelId = String(body?.modelId || '').trim();
+        try {
+          const us = await callHubRpc(hub, 'GetUserStatus', {});
+          chosen = selectAssistantModel(us, Boolean(audioBase64), requestedModelId);
+        } catch {
+          if (requestedModelId) chosen = { model: requestedModelId, label: '' };
+        }
+
+        let cascadeId = String(body?.cascadeId || '').trim();
+        let initialStepCount = 0;
+        if (!cascadeId) {
+          const started = await callHubRpc(hub, 'StartCascade', {
+            source: 'CORTEX_TRAJECTORY_SOURCE_CASCADE_CLIENT',
+            ...(chosen.model ? { requestedModel: chosen.model } : {}),
+          });
+          cascadeId = String(started?.cascadeId || '').trim();
+          if (!cascadeId) {
+            return sendJson(res, 502, { ok: false, error: '启动哈基米对话失败（未返回 cascadeId）' });
+          }
+          ephemeralAssistCascades.add(cascadeId);
+        } else {
+          try {
+            const existing = await callHubRpc(hub, 'GetCascadeTrajectory', { cascadeId });
+            initialStepCount = Math.max(
+              Array.isArray(existing?.trajectory?.steps) ? existing.trajectory.steps.length : 0,
+              Number(existing?.numTotalSteps || 0)
+            );
+          } catch {}
+        }
+
+        const items = text ? [{ text }] : [];
+        const sendPayload = {
+          cascadeId,
+          items,
+          ...(media.length ? { media } : {}),
+          ...(chosen.model ? { cascadeConfig: { plannerConfig: { planModel: chosen.model } } } : {}),
+        };
+        await callHubRpc(hub, 'SendUserCascadeMessage', sendPayload);
+        return sendJson(res, 200, {
+          ok: true,
+          cascadeId,
+          initialStepCount,
+          attachedScreen: Boolean(imageBase64),
+          attachedAudio: Boolean(audioBase64),
+          modelId: chosen.model,
+          modelLabel: chosen.label,
+          fallbackNote: chosen.fallbackNote || '',
+        });
+      }
+
+      if (apiName === 'assist-poll') {
+        const cascadeId = String(body?.cascadeId || '').trim();
+        if (!cascadeId) return sendJson(res, 400, { ok: false, error: '缺少 cascadeId' });
+        const afterStepIndex = Number(body?.afterStepIndex || 0);
+        const hub = (await getActiveHub(false)) || (await getActiveHub(true));
+        if (!hub) {
+          return sendJson(res, 503, { ok: false, error: isLocal ? '平板本机哈基米引擎尚未启动' : '远端哈基米服务未运行' });
+        }
+        const traj = await callHubRpc(hub, 'GetCascadeTrajectory', { cascadeId });
+        const steps = Array.isArray(traj?.trajectory?.steps) ? traj.trajectory.steps : [];
+        const total = Number(traj?.numTotalSteps || steps.length);
+        if (steps.length < total) {
+          try {
+            const extra = await callHubRpc(hub, 'GetCascadeTrajectorySteps', {
+              cascadeId,
+              stepOffset: steps.length,
+            });
+            if (Array.isArray(extra?.steps) && extra.steps.length) {
+              traj.trajectory = traj.trajectory || {};
+              traj.trajectory.steps = steps.concat(extra.steps);
+            }
+          } catch {}
+        }
+        const summary = summarizeAssistTrajectory(traj, afterStepIndex);
+        return sendJson(res, 200, { ok: true, cascadeId, ...summary });
+      }
+
+      if (apiName === 'assist-cancel') {
+        const cascadeId = String(body?.cascadeId || '').trim();
+        if (!cascadeId) return sendJson(res, 400, { ok: false, error: '缺少 cascadeId' });
+        const hub = (await getActiveHub(false)) || (await getActiveHub(true));
+        if (!hub) return sendJson(res, 200, { ok: true });
+        await callHubRpc(hub, 'CancelCascadeInvocation', { cascadeId });
+        return sendJson(res, 200, { ok: true });
+      }
+
+      if (apiName === 'assist-cleanup') {
+        const cascadeId = String(body?.cascadeId || '').trim();
+        if (!cascadeId) return sendJson(res, 200, { ok: true, deleted: false });
+        ephemeralAssistCascades.delete(cascadeId);
+        const hub = (await getActiveHub(false)) || (await getActiveHub(true));
+        if (!hub) return sendJson(res, 200, { ok: true, deleted: false });
+        const deleted = await deleteAssistantCascade(hub, cascadeId);
+        return sendJson(res, 200, { ok: true, deleted });
+      }
+
+      if (apiName === 'assist-keep') {
+        const cascadeId = String(body?.cascadeId || '').trim();
+        if (cascadeId) ephemeralAssistCascades.delete(cascadeId);
+        return sendJson(res, 200, { ok: true });
+      }
+
       const bundle = resourceLoader.ensureLoaded();
       if (apiName === 'token-history') {
         const hub = await getActiveHub(false);
@@ -1702,7 +2054,17 @@ function createCompanionGatewayServer(options = {}) {
         try { process.kill(-rec.child.pid, 'SIGKILL'); } catch {}
       }
       activeRuns.clear();
-      return new Promise((resolve) => server.close(() => resolve()));
+      return new Promise((resolve) => {
+        const timer = setTimeout(resolve, 1200);
+        if (typeof timer.unref === 'function') timer.unref();
+        server.close(() => {
+          clearTimeout(timer);
+          resolve();
+        });
+        if (typeof server.closeAllConnections === 'function') {
+          try { server.closeAllConnections(); } catch {}
+        }
+      });
     },
   };
 }
@@ -1802,6 +2164,9 @@ module.exports = {
   buildCompanionBridgeScript,
   buildCompanionMobileCss,
   injectCompanionAssetsIntoHtml,
+  extractAssistantModelFamilies,
+  selectAssistantModel,
+  summarizeAssistTrajectory,
   createCompanionGatewayServer,
   parseCliArgs,
 };

@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.HakimiRemote" parent="Theme.Material3.DayNight.NoActionBar">
+        <item name="colorPrimary">@color/apple_blue</item>
+        <item name="colorOnPrimary">#FFFFFF</item>
+        <item name="colorSecondary">@color/apple_surface_subtle</item>
+        <item name="colorOnSecondary">@color/apple_label</item>
+        <item name="colorSurface">@color/apple_card</item>
+        <item name="colorOnSurface">@color/apple_label</item>
+        <item name="android:windowBackground">@color/apple_canvas</item>
+        <item name="android:statusBarColor">@color/apple_canvas</item>
+        <item name="android:navigationBarColor">@color/apple_canvas</item>
+        <item name="android:windowLightStatusBar">false</item>
+    </style>
+</resources>
