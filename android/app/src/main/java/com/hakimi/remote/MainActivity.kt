@@ -9,13 +9,18 @@ import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.view.Gravity
 import android.view.View
 import android.widget.EditText
 import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
@@ -206,9 +211,8 @@ class MainActivity : AppCompatActivity() {
                 if (Settings.canDrawOverlays(this)) {
                     store.saveAssistPrefs(edgeGestureEnabled = true)
                     AssistEdgeGestureService.start(this, showHint = true)
-                    val spec = AssistEdgeGestureService.cornerSpecFor(store.load().assistEdgeCorner)
                     syncAssistEdgeGestureUi()
-                    Toast.makeText(this, "已开启：${spec.swipeHint}", Toast.LENGTH_LONG).show()
+                    Toast.makeText(this, "已开启：${AssistEdgeGestureService.formatSummary(store.load())}", Toast.LENGTH_LONG).show()
                 } else {
                     store.saveAssistPrefs(edgeGestureEnabled = true)
                     Toast.makeText(this, "请授予「显示在其他应用上层」权限后返回", Toast.LENGTH_LONG).show()
@@ -494,9 +498,8 @@ class MainActivity : AppCompatActivity() {
         swAssistAutoListen.isChecked = cfg.assistAutoListen
         swAssistEdgeGesture.isChecked = cfg.assistEdgeGestureEnabled && Settings.canDrawOverlays(this)
         layoutAssistEdgeCorner.visibility = if (swAssistEdgeGesture.isChecked) View.VISIBLE else View.GONE
-        val edgeSpec = AssistEdgeGestureService.cornerSpecFor(cfg.assistEdgeCorner)
-        tvAssistEdgeGestureSub.text = edgeSpec.swipeHint
-        tvAssistEdgeCornerValue.text = "${edgeSpec.shortLabel} ›"
+        tvAssistEdgeGestureSub.text = AssistEdgeGestureService.formatSummary(cfg)
+        tvAssistEdgeCornerValue.text = "自定义 ›"
         swAssistWakeWord.isChecked = cfg.assistWakeWordEnabled && WakeWordManager.hasRecordAudioPermission(this)
         swAssistWakeWordScreenOnly.isChecked = cfg.assistWakeWordScreenOnly
         layoutWakeWordScreenOnly.visibility = if (swAssistWakeWord.isChecked) View.VISIBLE else View.GONE
@@ -596,9 +599,8 @@ class MainActivity : AppCompatActivity() {
         if (!::swAssistEdgeGesture.isInitialized) return
         val cfg = store.load()
         val canOverlay = Settings.canDrawOverlays(this)
-        val spec = AssistEdgeGestureService.cornerSpecFor(cfg.assistEdgeCorner)
-        tvAssistEdgeGestureSub.text = spec.swipeHint
-        tvAssistEdgeCornerValue.text = "${spec.shortLabel} ›"
+        tvAssistEdgeGestureSub.text = AssistEdgeGestureService.formatSummary(cfg)
+        tvAssistEdgeCornerValue.text = "自定义 ›"
         if (cfg.assistEdgeGestureEnabled && canOverlay) {
             val wasRunning = AssistEdgeGestureService.isRunning
             if (!wasRunning) {
@@ -616,22 +618,385 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showEdgeCornerPickerDialog() {
-        val cfg = store.load()
-        val corners = AssistEdgeGestureService.ALL_CORNERS
-        val labels = corners.map { it.dialogLabel }.toTypedArray()
-        val curIdx = corners.indexOfFirst { it.id == cfg.assistEdgeCorner }.coerceAtLeast(0)
-        AlertDialog.Builder(this)
-            .setTitle("选择斜滑触发角落")
-            .setSingleChoiceItems(labels, curIdx) { dialog, which ->
-                val chosen = corners[which]
-                store.saveAssistPrefs(edgeCorner = chosen.id)
-                AssistEdgeGestureService.start(this, showHint = true)
-                syncAssistEdgeGestureUi()
-                Toast.makeText(this, "已切换至：${chosen.swipeHint}", Toast.LENGTH_SHORT).show()
-                dialog.dismiss()
+        val initial = store.load()
+        var side = initial.assistEdgeCorner.coerceIn(
+            AssistEdgeGestureService.SIDE_LEFT_UPPER,
+            AssistEdgeGestureService.SIDE_RIGHT_UPPER
+        )
+        var posPct = initial.assistEdgePositionPct
+        var lengthDp = initial.assistEdgeLengthDp
+        var widthDp = initial.assistEdgeWidthDp
+        var dirMask = AssistEdgeGestureService.normalizeDirections(initial.assistEdgeDirections)
+
+        val d = resources.displayMetrics.density
+        val cardColor = ContextCompat.getColor(this, R.color.apple_card)
+        val strokeColor = ContextCompat.getColor(this, R.color.apple_card_stroke)
+        val labelColor = ContextCompat.getColor(this, R.color.apple_label)
+        val secColor = ContextCompat.getColor(this, R.color.apple_label_secondary)
+        val blueColor = ContextCompat.getColor(this, R.color.apple_blue)
+        val blueSoft = ContextCompat.getColor(this, R.color.apple_blue_soft)
+        val segTrackColor = ContextCompat.getColor(this, R.color.apple_segment_track)
+        val segActiveColor = ContextCompat.getColor(this, R.color.apple_segment_active)
+        val subtleBg = ContextCompat.getColor(this, R.color.apple_surface_subtle)
+        val sepColor = ContextCompat.getColor(this, R.color.apple_separator)
+
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding((22f * d).toInt(), (20f * d).toInt(), (22f * d).toInt(), (18f * d).toInt())
+        }
+
+        // Apple-style Header
+        root.addView(TextView(this).apply {
+            text = "隐形侧边热区与手势"
+            textSize = 18f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(labelColor)
+        })
+        root.addView(TextView(this).apply {
+            text = "调节时屏幕边缘会实时显示蓝色热区，关闭后自动隐形"
+            textSize = 12.5f
+            setTextColor(secColor)
+            setPadding(0, (4f * d).toInt(), 0, (16f * d).toInt())
+        })
+
+        // 1. iOS Segmented Control for Left / Right side
+        root.addView(TextView(this).apply {
+            text = "触发侧边"
+            textSize = 13.5f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(labelColor)
+            setPadding(0, 0, 0, (8f * d).toInt())
+        })
+
+        val segWrap = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding((3f * d).toInt(), (3f * d).toInt(), (3f * d).toInt(), (3f * d).toInt())
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = 11f * d
+                setColor(segTrackColor)
             }
-            .setNegativeButton("取消", null)
-            .show()
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = (16f * d).toInt() }
+        }
+        val btnLeftSide = TextView(this).apply {
+            text = "左侧（推荐）"
+            textSize = 13.5f
+            gravity = Gravity.CENTER
+            setPadding(0, (8f * d).toInt(), 0, (8f * d).toInt())
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val btnRightSide = TextView(this).apply {
+            text = "右侧"
+            textSize = 13.5f
+            gravity = Gravity.CENTER
+            setPadding(0, (8f * d).toInt(), 0, (8f * d).toInt())
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        segWrap.addView(btnLeftSide)
+        segWrap.addView(btnRightSide)
+        root.addView(segWrap)
+
+        fun renderSideSegment() {
+            val isLeft = side != AssistEdgeGestureService.SIDE_RIGHT_UPPER
+            btnLeftSide.apply {
+                setTextColor(if (isLeft) labelColor else secColor)
+                typeface = if (isLeft) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+                elevation = if (isLeft) 2f * d else 0f
+                background = if (isLeft) GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius = 8.5f * d
+                    setColor(segActiveColor)
+                } else null
+            }
+            btnRightSide.apply {
+                setTextColor(if (!isLeft) labelColor else secColor)
+                typeface = if (!isLeft) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+                elevation = if (!isLeft) 2f * d else 0f
+                background = if (!isLeft) GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius = 8.5f * d
+                    setColor(segActiveColor)
+                } else null
+            }
+        }
+        renderSideSegment()
+
+        // Helper for crisp Apple-Blue SeekBar rows
+        fun addSliderRow(
+            title: String,
+            minVal: Int,
+            maxVal: Int,
+            currentVal: Int,
+            unitFormatter: (Int) -> String,
+            onChanged: (Int) -> Unit
+        ): Pair<SeekBar, TextView> {
+            val header = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, (2f * d).toInt(), 0, (4f * d).toInt())
+            }
+            val tvTitle = TextView(this).apply {
+                text = title
+                textSize = 13.5f
+                setTextColor(labelColor)
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            val tvVal = TextView(this).apply {
+                text = unitFormatter(currentVal)
+                textSize = 12.5f
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(blueColor)
+                setPadding((8f * d).toInt(), (2f * d).toInt(), (8f * d).toInt(), (2f * d).toInt())
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius = 999f * d
+                    setColor(blueSoft)
+                }
+            }
+            header.addView(tvTitle)
+            header.addView(tvVal)
+            root.addView(header)
+
+            val sb = SeekBar(this).apply {
+                max = maxVal - minVal
+                progress = (currentVal - minVal).coerceIn(0, maxVal - minVal)
+                progressTintList = ColorStateList.valueOf(blueColor)
+                progressBackgroundTintList = ColorStateList.valueOf(sepColor)
+                thumbTintList = ColorStateList.valueOf(blueColor)
+                splitTrack = false
+                setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                    override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                        val v = minVal + progress
+                        tvVal.text = unitFormatter(v)
+                        if (fromUser) onChanged(v)
+                    }
+                    override fun onStartTrackingTouch(seekBar: SeekBar?) {}
+                    override fun onStopTrackingTouch(seekBar: SeekBar?) {}
+                })
+            }
+            root.addView(sb, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = (12f * d).toInt() })
+            return sb to tvVal
+        }
+
+        fun persistAndPreview() {
+            store.saveAssistPrefs(
+                edgeCorner = side,
+                edgePositionPct = posPct,
+                edgeLengthDp = lengthDp,
+                edgeWidthDp = widthDp,
+                edgeDirections = dirMask
+            )
+            AssistEdgeGestureService.updateLivePreview(this, previewVisible = true)
+            tvAssistEdgeGestureSub.text = AssistEdgeGestureService.formatSummary(store.load())
+        }
+
+        val (sbPos, tvPosVal) = addSliderRow(
+            title = "垂直位置（从上到下）",
+            minVal = AssistEdgeGestureService.MIN_POSITION_PCT,
+            maxVal = AssistEdgeGestureService.MAX_POSITION_PCT,
+            currentVal = posPct,
+            unitFormatter = { "$it%" },
+            onChanged = { v -> posPct = v; persistAndPreview() }
+        )
+        val (sbLen, tvLenVal) = addSliderRow(
+            title = "热区长度",
+            minVal = AssistEdgeGestureService.MIN_LENGTH_DP,
+            maxVal = AssistEdgeGestureService.MAX_LENGTH_DP,
+            currentVal = lengthDp,
+            unitFormatter = { "$it dp" },
+            onChanged = { v -> lengthDp = v; persistAndPreview() }
+        )
+        val (sbWid, tvWidVal) = addSliderRow(
+            title = "热区宽度（贴边灵敏宽度）",
+            minVal = AssistEdgeGestureService.MIN_WIDTH_DP,
+            maxVal = AssistEdgeGestureService.MAX_WIDTH_DP,
+            currentVal = widthDp,
+            unitFormatter = { "$it dp" },
+            onChanged = { v -> widthDp = v; persistAndPreview() }
+        )
+
+        // 5. Apple-style selectable Pill Chips for swipe directions
+        root.addView(TextView(this).apply {
+            text = "触发手势方向（可多选）"
+            textSize = 13.5f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(labelColor)
+            setPadding(0, (4f * d).toInt(), 0, (10f * d).toInt())
+        })
+        val chipRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = (20f * d).toInt() }
+        }
+        fun makeDirChip(addEndMargin: Boolean): TextView = TextView(this).apply {
+            textSize = 13f
+            gravity = Gravity.CENTER
+            setPadding((6f * d).toInt(), (10f * d).toInt(), (6f * d).toInt(), (10f * d).toInt())
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                if (addEndMargin) marginEnd = (8f * d).toInt()
+            }
+        }
+        val chipStraight = makeDirChip(addEndMargin = true)
+        val chipUp = makeDirChip(addEndMargin = true)
+        val chipDown = makeDirChip(addEndMargin = false)
+        chipRow.addView(chipStraight)
+        chipRow.addView(chipUp)
+        chipRow.addView(chipDown)
+        root.addView(chipRow)
+
+        fun styleDirChip(tv: TextView, label: String, selected: Boolean) {
+            tv.text = if (selected) "✓ $label" else label
+            tv.setTextColor(if (selected) Color.WHITE else secColor)
+            tv.typeface = if (selected) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+            tv.background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = 11f * d
+                setColor(if (selected) blueColor else subtleBg)
+            }
+        }
+
+        fun refreshDirectionChips() {
+            val isLeft = side != AssistEdgeGestureService.SIDE_RIGHT_UPPER
+            styleDirChip(
+                chipStraight,
+                if (isLeft) "横滑 →" else "横滑 ←",
+                (dirMask and AssistEdgeGestureService.DIR_STRAIGHT) != 0
+            )
+            styleDirChip(
+                chipUp,
+                if (isLeft) "斜上 ↗" else "斜上 ↖",
+                (dirMask and AssistEdgeGestureService.DIR_UP) != 0
+            )
+            styleDirChip(
+                chipDown,
+                if (isLeft) "斜下 ↘" else "斜下 ↙",
+                (dirMask and AssistEdgeGestureService.DIR_DOWN) != 0
+            )
+        }
+        refreshDirectionChips()
+
+        fun toggleDirFlag(flag: Int) {
+            val isOn = (dirMask and flag) != 0
+            val candidate = if (isOn) (dirMask and flag.inv()) else (dirMask or flag)
+            if (candidate == 0) {
+                Toast.makeText(this, "至少保留一种滑动方向", Toast.LENGTH_SHORT).show()
+                return
+            }
+            dirMask = candidate
+            refreshDirectionChips()
+            persistAndPreview()
+        }
+        chipStraight.setOnClickListener { toggleDirFlag(AssistEdgeGestureService.DIR_STRAIGHT) }
+        chipUp.setOnClickListener { toggleDirFlag(AssistEdgeGestureService.DIR_UP) }
+        chipDown.setOnClickListener { toggleDirFlag(AssistEdgeGestureService.DIR_DOWN) }
+
+        btnLeftSide.setOnClickListener {
+            if (side != AssistEdgeGestureService.SIDE_LEFT_UPPER) {
+                side = AssistEdgeGestureService.SIDE_LEFT_UPPER
+                renderSideSegment()
+                refreshDirectionChips()
+                persistAndPreview()
+            }
+        }
+        btnRightSide.setOnClickListener {
+            if (side != AssistEdgeGestureService.SIDE_RIGHT_UPPER) {
+                side = AssistEdgeGestureService.SIDE_RIGHT_UPPER
+                renderSideSegment()
+                refreshDirectionChips()
+                persistAndPreview()
+            }
+        }
+
+        // Bottom Apple-style action buttons
+        val btnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val btnReset = TextView(this).apply {
+            text = "恢复默认"
+            textSize = 14.5f
+            gravity = Gravity.CENTER
+            setTextColor(secColor)
+            setPadding((14f * d).toInt(), (11f * d).toInt(), (14f * d).toInt(), (11f * d).toInt())
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = 12f * d
+                setColor(subtleBg)
+            }
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = (10f * d).toInt()
+            }
+        }
+        val btnDone = TextView(this).apply {
+            text = "完成"
+            textSize = 14.5f
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            setPadding((14f * d).toInt(), (11f * d).toInt(), (14f * d).toInt(), (11f * d).toInt())
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = 12f * d
+                setColor(blueColor)
+            }
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.35f)
+        }
+        btnRow.addView(btnReset)
+        btnRow.addView(btnDone)
+        root.addView(btnRow)
+
+        val scroll = ScrollView(this).apply {
+            addView(root)
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = 22f * d
+                setColor(cardColor)
+                setStroke((1f * d).toInt().coerceAtLeast(1), strokeColor)
+            }
+        }
+
+        val dialog = AlertDialog.Builder(this)
+            .setView(scroll)
+            .create()
+
+        btnReset.setOnClickListener {
+            side = AssistEdgeGestureService.SIDE_LEFT_UPPER
+            posPct = AssistEdgeGestureService.DEFAULT_POSITION_PCT
+            lengthDp = AssistEdgeGestureService.DEFAULT_LENGTH_DP
+            widthDp = AssistEdgeGestureService.DEFAULT_WIDTH_DP
+            dirMask = AssistEdgeGestureService.DIR_ALL
+            renderSideSegment()
+            sbPos.progress = posPct - AssistEdgeGestureService.MIN_POSITION_PCT
+            tvPosVal.text = "$posPct%"
+            sbLen.progress = lengthDp - AssistEdgeGestureService.MIN_LENGTH_DP
+            tvLenVal.text = "$lengthDp dp"
+            sbWid.progress = widthDp - AssistEdgeGestureService.MIN_WIDTH_DP
+            tvWidVal.text = "$widthDp dp"
+            refreshDirectionChips()
+            persistAndPreview()
+            Toast.makeText(this, "已恢复默认（左侧偏上 · 120dp · 横滑/斜上/斜下）", Toast.LENGTH_SHORT).show()
+        }
+        btnDone.setOnClickListener { dialog.dismiss() }
+
+        dialog.setOnShowListener {
+            dialog.window?.setBackgroundDrawableResource(android.R.color.transparent)
+            AssistEdgeGestureService.updateLivePreview(this, previewVisible = true)
+        }
+
+        dialog.setOnDismissListener {
+            AssistEdgeGestureService.updateLivePreview(this, previewVisible = false)
+            syncAssistEdgeGestureUi()
+        }
+
+        dialog.show()
     }
 
     private fun refreshWakeWordUi() {

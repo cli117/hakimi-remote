@@ -19,89 +19,110 @@ import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
+import kotlin.math.abs
 import kotlin.math.hypot
-import kotlin.math.max
-import kotlin.math.min
+import kotlin.math.roundToInt
 
 /**
- * 100% invisible, compact corner diagonal-inward swipe detector (`36dp x 36dp` tucked cleanly into
- * a screen corner) for summoning Hakimi Assist without ever blocking middle-edge System Back
- * swipes, top notification/Control Center pull-downs, or OEM bottom-right corner gestures.
+ * 100% invisible, fully customizable side-edge gesture trigger for Hakimi Assist:
+ * - Side: Left (default) or Right
+ * - Vertical position: 0%..100% along the safe edge track (default 16%, upper side)
+ * - Length: 60dp..220dp (default 120dp)
+ * - Width: 14dp..36dp (default 22dp)
+ * - Direction bitmask: any non-empty combination of Straight inward, Diagonal-up inward, and
+ *   Diagonal-down inward (default all 3 enabled for ~99% hit rate).
  *
- * Defaults to **Bottom-Left (swipe up-right ↗)** — matching standard Android Assistant ergonomics
- * while keeping 100% of the right edge and >95% of the left edge completely native. Users can also
- * choose any of the 4 corners in Settings.
+ * Also supports live persistent translucent preview while the Settings dialog is open so the user
+ * can literally watch the hotspot move and resize in real time on the actual screen edge.
  */
 class AssistEdgeGestureService : Service() {
 
-    data class CornerSpec(
-        val id: Int,
-        val shortLabel: String,
-        val swipeHint: String,
-        val dialogLabel: String,
-        val isLeft: Boolean,
-        val isTop: Boolean
-    )
+    data class EdgeGestureConfig(
+        val side: Int = SIDE_LEFT_UPPER,
+        val positionPct: Int = DEFAULT_POSITION_PCT,
+        val lengthDp: Int = DEFAULT_LENGTH_DP,
+        val widthDp: Int = DEFAULT_WIDTH_DP,
+        val directions: Int = DIR_ALL
+    ) {
+        val isLeft: Boolean get() = side != SIDE_RIGHT_UPPER
+    }
 
     companion object {
         const val EXTRA_SHOW_HINT = "extra_show_hint"
+        const val EXTRA_PREVIEW_MODE = "extra_preview_mode"
 
-        const val CORNER_BOTTOM_LEFT = 0
-        const val CORNER_TOP_LEFT = 1
-        const val CORNER_TOP_RIGHT = 2
-        const val CORNER_BOTTOM_RIGHT = 3
+        const val SIDE_LEFT_UPPER = 0
+        const val SIDE_RIGHT_UPPER = 1
 
-        private const val HOTSPOT_SIZE_DP = 36f
-        private const val MIN_AXIS_DP = 34f
-        private const val MIN_DIST_DP = 50f
-        private const val MIN_DIAGONAL_RATIO = 0.40f
+        const val DIR_STRAIGHT = 1
+        const val DIR_UP = 2
+        const val DIR_DOWN = 4
+        const val DIR_ALL = DIR_STRAIGHT or DIR_UP or DIR_DOWN
 
-        val ALL_CORNERS = listOf(
-            CornerSpec(
-                id = CORNER_BOTTOM_LEFT,
-                shortLabel = "左下角（推荐）",
-                swipeHint = "左下角向右上斜滑，不挡侧边返回与原子工作台",
-                dialogLabel = "左下角 · 向右上斜滑（推荐，不挡返回与原子工作台）",
-                isLeft = true,
-                isTop = false
-            ),
-            CornerSpec(
-                id = CORNER_TOP_LEFT,
-                shortLabel = "左上角",
-                swipeHint = "左上角向右下斜滑，任意界面即呼即用",
-                dialogLabel = "左上角 · 向右下斜滑",
-                isLeft = true,
-                isTop = true
-            ),
-            CornerSpec(
-                id = CORNER_TOP_RIGHT,
-                shortLabel = "右上角",
-                swipeHint = "右上角向左下斜滑，任意界面即呼即用",
-                dialogLabel = "右上角 · 向左下斜滑",
-                isLeft = false,
-                isTop = true
-            ),
-            CornerSpec(
-                id = CORNER_BOTTOM_RIGHT,
-                shortLabel = "右下角",
-                swipeHint = "右下角向左上斜滑，任意界面即呼即用",
-                dialogLabel = "右下角 · 向左上斜滑",
-                isLeft = false,
-                isTop = false
-            )
-        )
+        const val MIN_POSITION_PCT = 0
+        const val MAX_POSITION_PCT = 100
+        const val DEFAULT_POSITION_PCT = 16
 
-        fun cornerSpecFor(cornerId: Int): CornerSpec {
-            return ALL_CORNERS.firstOrNull { it.id == cornerId } ?: ALL_CORNERS[0]
+        const val MIN_LENGTH_DP = 60
+        const val MAX_LENGTH_DP = 220
+        const val DEFAULT_LENGTH_DP = 120
+
+        const val MIN_WIDTH_DP = 14
+        const val MAX_WIDTH_DP = 36
+        const val DEFAULT_WIDTH_DP = 22
+
+        private const val TOP_SAFE_MARGIN_DP = 52f
+        private const val BOTTOM_SAFE_MARGIN_DP = 28f
+        private const val MIN_INWARD_DP = 22f
+        private const val MIN_DIST_DP = 30f
+        private const val STRAIGHT_MAX_SLOPE = 0.48f // ~25.6 deg
+        private const val DIAG_MIN_SLOPE = 0.38f     // ~20.8 deg (slight overlap -> zero dead gap)
+        private const val DIAG_MAX_SLOPE = 2.15f     // ~65 deg (filters pure vertical scroll)
+
+        fun normalizeDirections(mask: Int): Int {
+            val clean = mask and DIR_ALL
+            return if (clean == 0) DIR_ALL else clean
+        }
+
+        fun formatSummary(cfg: TunnelConfig): String {
+            val isLeft = cfg.assistEdgeCorner != SIDE_RIGHT_UPPER
+            val sideName = if (isLeft) "左侧" else "右侧"
+            val posDesc = when {
+                cfg.assistEdgePositionPct <= 30 -> "偏上"
+                cfg.assistEdgePositionPct >= 70 -> "偏下"
+                else -> "中段"
+            }
+            val dirs = normalizeDirections(cfg.assistEdgeDirections)
+            val parts = mutableListOf<String>()
+            if ((dirs and DIR_STRAIGHT) != 0) parts.add("横滑")
+            if ((dirs and DIR_UP) != 0) parts.add("斜上")
+            if ((dirs and DIR_DOWN) != 0) parts.add("斜下")
+            return "$sideName$posDesc(${cfg.assistEdgePositionPct}%) · ${cfg.assistEdgeLengthDp}dp · ${parts.joinToString("/")}"
         }
 
         /**
-         * Pure JVM-testable diagonal inward swipe detector for all 4 screen corners.
-         * Rejects straight horizontal Back swipes, straight vertical edge swipes, outward drags,
-         * and short accidental touches.
+         * Pure JVM-testable vertical Y placement calculator along the safe edge track.
          */
-        internal fun isCornerDiagonalTrigger(
-            cornerId: Int,
+        internal fun computeZoneTopPx(
+            screenHeightPx: Int,
+            stripHeightPx: Int,
+            positionPct: Int,
+            density: Float
+        ): Int {
+            val safeTop = (TOP_SAFE_MARGIN_DP * density).roundToInt()
+            val safeBottom = (BOTTOM_SAFE_MARGIN_DP * density).roundToInt()
+            val maxTop = (screenHeightPx - stripHeightPx - safeBottom).coerceAtLeast(safeTop)
+            val clampedPct = positionPct.coerceIn(MIN_POSITION_PCT, MAX_POSITION_PCT)
+            return safeTop + ((maxTop - safeTop) * (clampedPct / 100f)).roundToInt()
+        }
+
+        /**
+         * Pure JVM-testable directional inward swipe matcher supporting any non-empty bitmask of
+         * [DIR_STRAIGHT], [DIR_UP], and [DIR_DOWN].
+         */
+        internal fun isEdgeSwipeTrigger(
+            side: Int,
+            directionsMask: Int,
             downX: Float,
             downY: Float,
             curX: Float,
@@ -109,25 +130,50 @@ class AssistEdgeGestureService : Service() {
             density: Float
         ): Boolean {
             if (density <= 0f) return false
-            val spec = cornerSpecFor(cornerId)
-            val inwardX = if (spec.isLeft) (curX - downX) else (downX - curX)
-            val inwardY = if (spec.isTop) (curY - downY) else (downY - curY)
-            val minAxisPx = MIN_AXIS_DP * density
-            if (inwardX < minAxisPx || inwardY < minAxisPx) return false
-            val shorter = min(inwardX, inwardY)
-            val longer = max(inwardX, inwardY)
-            if (longer <= 0f || shorter / longer < MIN_DIAGONAL_RATIO) return false
-            return hypot(inwardX.toDouble(), inwardY.toDouble()) >= (MIN_DIST_DP * density)
+            val mask = normalizeDirections(directionsMask)
+            val isLeft = side != SIDE_RIGHT_UPPER
+            val inwardDx = if (isLeft) (curX - downX) else (downX - curX)
+            if (inwardDx < MIN_INWARD_DP * density) return false
+            val upDy = downY - curY // positive = upward, negative = downward
+            if (hypot(inwardDx.toDouble(), upDy.toDouble()) < MIN_DIST_DP * density) return false
+
+            val slope = upDy / inwardDx
+            if ((mask and DIR_STRAIGHT) != 0 && abs(slope) <= STRAIGHT_MAX_SLOPE) {
+                return true
+            }
+            if ((mask and DIR_UP) != 0 && slope >= DIAG_MIN_SLOPE && slope <= DIAG_MAX_SLOPE) {
+                return true
+            }
+            if ((mask and DIR_DOWN) != 0 && (-slope) >= DIAG_MIN_SLOPE && (-slope) <= DIAG_MAX_SLOPE) {
+                return true
+            }
+            return false
         }
 
         @Volatile
         var isRunning: Boolean = false
             private set
 
+        @Volatile
+        private var activeInstance: AssistEdgeGestureService? = null
+
         fun start(context: Context, showHint: Boolean = false) {
             if (!Settings.canDrawOverlays(context)) return
             val intent = Intent(context, AssistEdgeGestureService::class.java).apply {
                 putExtra(EXTRA_SHOW_HINT, showHint)
+            }
+            context.startService(intent)
+        }
+
+        fun updateLivePreview(context: Context, previewVisible: Boolean) {
+            if (!Settings.canDrawOverlays(context)) return
+            val inst = activeInstance
+            if (inst != null && isRunning) {
+                inst.applyLivePreviewFromUi(previewVisible)
+                return
+            }
+            val intent = Intent(context, AssistEdgeGestureService::class.java).apply {
+                putExtra(EXTRA_PREVIEW_MODE, if (previewVisible) 1 else 0)
             }
             context.startService(intent)
         }
@@ -140,22 +186,34 @@ class AssistEdgeGestureService : Service() {
     private var windowManager: WindowManager? = null
     private var sensorView: View? = null
     private var layoutParams: WindowManager.LayoutParams? = null
-    private var activeCorner: Int = CORNER_BOTTOM_LEFT
+    private var activeConfig: EdgeGestureConfig = EdgeGestureConfig()
+    private var persistentPreview: Boolean = false
     private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
     private val hideHintRunnable = Runnable {
-        sensorView?.setBackgroundColor(Color.argb(1, 0, 0, 0))
+        if (!persistentPreview) {
+            sensorView?.setBackgroundColor(Color.argb(1, 0, 0, 0))
+        }
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val desiredCorner = loadConfiguredCorner()
-        if (desiredCorner != activeCorner) {
-            activeCorner = desiredCorner
-            applyCornerLayout()
-        }
-        if (intent?.getBooleanExtra(EXTRA_SHOW_HINT, false) == true) {
-            flashTemporaryCornerHint()
+        activeConfig = loadConfiguredEdge()
+        applyEdgeLayout()
+
+        val previewMode = intent?.getIntExtra(EXTRA_PREVIEW_MODE, -1) ?: -1
+        if (previewMode == 1) {
+            persistentPreview = true
+            mainHandler.removeCallbacks(hideHintRunnable)
+            applyPreviewDrawable(strong = true)
+        } else if (previewMode == 0) {
+            persistentPreview = false
+            mainHandler.removeCallbacks(hideHintRunnable)
+            sensorView?.setBackgroundColor(Color.argb(1, 0, 0, 0))
+        } else if (intent?.getBooleanExtra(EXTRA_SHOW_HINT, false) == true) {
+            flashTemporaryEdgeHint()
+        } else if (persistentPreview) {
+            applyPreviewDrawable(strong = true)
         }
         return START_STICKY
     }
@@ -168,11 +226,10 @@ class AssistEdgeGestureService : Service() {
             return
         }
         isRunning = true
-        activeCorner = loadConfiguredCorner()
+        activeInstance = this
+        activeConfig = loadConfiguredEdge()
         val wm = getSystemService(WindowManager::class.java)
         windowManager = wm
-        val density = resources.displayMetrics.density
-        val sizePx = (HOTSPOT_SIZE_DP * density).toInt()
 
         val view = object : View(this) {
             override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
@@ -181,7 +238,6 @@ class AssistEdgeGestureService : Service() {
                     val w = right - left
                     val h = bottom - top
                     if (w > 0 && h > 0) {
-                        // Exclude only this tiny 36dp corner square so >95% of side edges stay native Back
                         systemGestureExclusionRects = listOf(Rect(0, 0, w, h))
                     }
                 }
@@ -193,7 +249,7 @@ class AssistEdgeGestureService : Service() {
             isHapticFeedbackEnabled = true
         }
 
-        val params = createCornerParams(activeCorner, sizePx)
+        val params = createEdgeParams(activeConfig)
         layoutParams = params
 
         var downRawX = 0f
@@ -209,9 +265,11 @@ class AssistEdgeGestureService : Service() {
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
-                    if (!triggered) {
-                        if (isCornerDiagonalTrigger(
-                                cornerId = activeCorner,
+                    if (!triggered && !persistentPreview) {
+                        val cfg = activeConfig
+                        if (isEdgeSwipeTrigger(
+                                side = cfg.side,
+                                directionsMask = cfg.directions,
                                 downX = downRawX,
                                 downY = downRawY,
                                 curX = event.rawX,
@@ -258,23 +316,45 @@ class AssistEdgeGestureService : Service() {
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
-        applyCornerLayout()
+        applyEdgeLayout()
+        if (persistentPreview) applyPreviewDrawable(strong = true)
         AssistOverlayManager.onConfigurationChanged()
     }
 
-    private fun loadConfiguredCorner(): Int {
+    private fun loadConfiguredEdge(): EdgeGestureConfig {
         return try {
-            ConfigStore(applicationContext).load().assistEdgeCorner
+            val cfg = ConfigStore(applicationContext).load()
+            EdgeGestureConfig(
+                side = cfg.assistEdgeCorner.coerceIn(SIDE_LEFT_UPPER, SIDE_RIGHT_UPPER),
+                positionPct = cfg.assistEdgePositionPct.coerceIn(MIN_POSITION_PCT, MAX_POSITION_PCT),
+                lengthDp = cfg.assistEdgeLengthDp.coerceIn(MIN_LENGTH_DP, MAX_LENGTH_DP),
+                widthDp = cfg.assistEdgeWidthDp.coerceIn(MIN_WIDTH_DP, MAX_WIDTH_DP),
+                directions = normalizeDirections(cfg.assistEdgeDirections)
+            )
         } catch (_: Throwable) {
-            CORNER_BOTTOM_LEFT
+            EdgeGestureConfig()
         }
     }
 
-    private fun applyCornerLayout() {
+    private fun applyLivePreviewFromUi(previewVisible: Boolean) {
+        mainHandler.post {
+            if (!isRunning || sensorView == null) return@post
+            activeConfig = loadConfiguredEdge()
+            applyEdgeLayout()
+            persistentPreview = previewVisible
+            mainHandler.removeCallbacks(hideHintRunnable)
+            if (previewVisible) {
+                applyPreviewDrawable(strong = true)
+            } else {
+                sensorView?.setBackgroundColor(Color.argb(1, 0, 0, 0))
+            }
+        }
+    }
+
+    private fun applyEdgeLayout() {
         val view = sensorView ?: return
         val wm = windowManager ?: return
-        val sizePx = (HOTSPOT_SIZE_DP * resources.displayMetrics.density).toInt()
-        val updated = createCornerParams(activeCorner, sizePx)
+        val updated = createEdgeParams(activeConfig)
         layoutParams = updated
         try {
             wm.updateViewLayout(view, updated)
@@ -282,13 +362,17 @@ class AssistEdgeGestureService : Service() {
         }
     }
 
-    private fun createCornerParams(cornerId: Int, sizePx: Int): WindowManager.LayoutParams {
-        val spec = cornerSpecFor(cornerId)
-        val horiz = if (spec.isLeft) Gravity.START else Gravity.END
-        val vert = if (spec.isTop) Gravity.TOP else Gravity.BOTTOM
+    private fun createEdgeParams(cfg: EdgeGestureConfig): WindowManager.LayoutParams {
+        val dm = resources.displayMetrics
+        val density = dm.density
+        val widthPx = (cfg.widthDp * density).roundToInt()
+        val maxReasonableHeight = (dm.heightPixels * 0.45f).roundToInt().coerceAtLeast((MIN_LENGTH_DP * density).roundToInt())
+        val heightPx = (cfg.lengthDp * density).roundToInt().coerceIn((MIN_LENGTH_DP * density).roundToInt(), maxReasonableHeight)
+        val yPos = computeZoneTopPx(dm.heightPixels, heightPx, cfg.positionPct, density)
+        val horiz = if (cfg.isLeft) Gravity.START else Gravity.END
         return WindowManager.LayoutParams(
-            sizePx,
-            sizePx,
+            widthPx,
+            heightPx,
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
             } else {
@@ -298,50 +382,50 @@ class AssistEdgeGestureService : Service() {
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
         ).apply {
-            gravity = vert or horiz
+            gravity = Gravity.TOP or horiz
             x = 0
-            y = 0
+            y = yPos
         }
     }
 
-    /**
-     * Briefly shows a crisp quarter-rounded translucent indicator in the active corner for 1.6s
-     * when toggled on or switched, then fades back to 100% invisible.
-     */
-    private fun flashTemporaryCornerHint() {
+    private fun applyPreviewDrawable(strong: Boolean) {
         val v = sensorView ?: return
         val density = resources.displayMetrics.density
-        val r = 20f * density
-        val spec = cornerSpecFor(activeCorner)
-        // Round only the inward-facing corner so the glow hugs the physical bevel naturally
-        val radii = when {
-            spec.isLeft && !spec.isTop -> floatArrayOf(0f, 0f, r, r, 0f, 0f, 0f, 0f) // bottom-left -> round top-right
-            spec.isLeft && spec.isTop -> floatArrayOf(0f, 0f, 0f, 0f, r, r, 0f, 0f)  // top-left -> round bottom-right
-            !spec.isLeft && spec.isTop -> floatArrayOf(0f, 0f, 0f, 0f, 0f, 0f, r, r) // top-right -> round bottom-left
-            else -> floatArrayOf(r, r, 0f, 0f, 0f, 0f, 0f, 0f)                       // bottom-right -> round top-left
+        val r = 12f * density
+        val radii = if (activeConfig.isLeft) {
+            floatArrayOf(0f, 0f, r, r, r, r, 0f, 0f)
+        } else {
+            floatArrayOf(r, r, 0f, 0f, 0f, 0f, r, r)
         }
-        val glow = GradientDrawable().apply {
+        v.background = GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
             cornerRadii = radii
-            setColor(Color.parseColor("#88007AFF"))
+            setColor(Color.parseColor(if (strong) "#AA007AFF" else "#88007AFF"))
+            if (strong) {
+                setStroke((1.5f * density).roundToInt().coerceAtLeast(1), Color.parseColor("#DDFFFFFF"))
+            }
         }
-        v.background = glow
+    }
+
+    private fun flashTemporaryEdgeHint() {
+        if (persistentPreview) return
+        applyPreviewDrawable(strong = false)
         mainHandler.removeCallbacks(hideHintRunnable)
         mainHandler.postDelayed(hideHintRunnable, 1600L)
     }
 
     private fun launchAssistOverlay() {
-        // Prefer Android's native VoiceInteractionSession when bound for zero-ADB OS screenshot
         if (HakimiVoiceInteractionService.tryTriggerSystemAssistSession()) {
             FlClashAutoStarter.ensureStartedAsync(this)
             return
         }
-        // Summon directly into zero-zoom TYPE_APPLICATION_OVERLAY Dialog (with clean pre-capture)
         AssistOverlayManager.summon(this, fromWakeWord = false)
     }
 
     override fun onDestroy() {
         isRunning = false
+        if (activeInstance === this) activeInstance = null
+        persistentPreview = false
         mainHandler.removeCallbacksAndMessages(null)
         sensorView?.let { v ->
             try {

@@ -25,7 +25,11 @@ data class TunnelConfig(
     val assistTtsEnabled: Boolean = true,
     val assistIncludeScreen: Boolean = true,
     val assistEdgeGestureEnabled: Boolean = false,
-    val assistEdgeCorner: Int = AssistEdgeGestureService.CORNER_BOTTOM_LEFT,
+    val assistEdgeCorner: Int = AssistEdgeGestureService.SIDE_LEFT_UPPER,
+    val assistEdgePositionPct: Int = AssistEdgeGestureService.DEFAULT_POSITION_PCT,
+    val assistEdgeLengthDp: Int = AssistEdgeGestureService.DEFAULT_LENGTH_DP,
+    val assistEdgeWidthDp: Int = AssistEdgeGestureService.DEFAULT_WIDTH_DP,
+    val assistEdgeDirections: Int = AssistEdgeGestureService.DIR_ALL,
     val assistWakeWordEnabled: Boolean = false,
     val assistWakeWordScreenOnly: Boolean = true,
     val assistWakeWordSensitivity: Int = WakeWordAudioProcessor.SENSITIVITY_STANDARD,
@@ -84,8 +88,17 @@ class ConfigStore(context: Context) {
         assistTtsEnabled = prefs.getBoolean("assistTtsEnabled", true),
         assistIncludeScreen = prefs.getBoolean("assistIncludeScreen", true),
         assistEdgeGestureEnabled = prefs.getBoolean("assistEdgeGestureEnabled", false),
-        assistEdgeCorner = prefs.getInt("assistEdgeCorner", AssistEdgeGestureService.CORNER_BOTTOM_LEFT)
-            .coerceIn(AssistEdgeGestureService.CORNER_BOTTOM_LEFT, AssistEdgeGestureService.CORNER_BOTTOM_RIGHT),
+        assistEdgeCorner = prefs.getInt("assistEdgeCorner", AssistEdgeGestureService.SIDE_LEFT_UPPER)
+            .coerceIn(AssistEdgeGestureService.SIDE_LEFT_UPPER, AssistEdgeGestureService.SIDE_RIGHT_UPPER),
+        assistEdgePositionPct = prefs.getInt("assistEdgePositionPct", AssistEdgeGestureService.DEFAULT_POSITION_PCT)
+            .coerceIn(AssistEdgeGestureService.MIN_POSITION_PCT, AssistEdgeGestureService.MAX_POSITION_PCT),
+        assistEdgeLengthDp = prefs.getInt("assistEdgeLengthDp", AssistEdgeGestureService.DEFAULT_LENGTH_DP)
+            .coerceIn(AssistEdgeGestureService.MIN_LENGTH_DP, AssistEdgeGestureService.MAX_LENGTH_DP),
+        assistEdgeWidthDp = prefs.getInt("assistEdgeWidthDp", AssistEdgeGestureService.DEFAULT_WIDTH_DP)
+            .coerceIn(AssistEdgeGestureService.MIN_WIDTH_DP, AssistEdgeGestureService.MAX_WIDTH_DP),
+        assistEdgeDirections = AssistEdgeGestureService.normalizeDirections(
+            prefs.getInt("assistEdgeDirections", AssistEdgeGestureService.DIR_ALL)
+        ),
         assistWakeWordEnabled = prefs.getBoolean("assistWakeWordEnabled", false),
         assistWakeWordScreenOnly = prefs.getBoolean("assistWakeWordScreenOnly", true),
         assistWakeWordSensitivity = prefs.getInt("assistWakeWordSensitivity", WakeWordAudioProcessor.SENSITIVITY_STANDARD)
@@ -127,9 +140,34 @@ class ConfigStore(context: Context) {
             .putInt(
                 "assistEdgeCorner",
                 cfg.assistEdgeCorner.coerceIn(
-                    AssistEdgeGestureService.CORNER_BOTTOM_LEFT,
-                    AssistEdgeGestureService.CORNER_BOTTOM_RIGHT
+                    AssistEdgeGestureService.SIDE_LEFT_UPPER,
+                    AssistEdgeGestureService.SIDE_RIGHT_UPPER
                 )
+            )
+            .putInt(
+                "assistEdgePositionPct",
+                cfg.assistEdgePositionPct.coerceIn(
+                    AssistEdgeGestureService.MIN_POSITION_PCT,
+                    AssistEdgeGestureService.MAX_POSITION_PCT
+                )
+            )
+            .putInt(
+                "assistEdgeLengthDp",
+                cfg.assistEdgeLengthDp.coerceIn(
+                    AssistEdgeGestureService.MIN_LENGTH_DP,
+                    AssistEdgeGestureService.MAX_LENGTH_DP
+                )
+            )
+            .putInt(
+                "assistEdgeWidthDp",
+                cfg.assistEdgeWidthDp.coerceIn(
+                    AssistEdgeGestureService.MIN_WIDTH_DP,
+                    AssistEdgeGestureService.MAX_WIDTH_DP
+                )
+            )
+            .putInt(
+                "assistEdgeDirections",
+                AssistEdgeGestureService.normalizeDirections(cfg.assistEdgeDirections)
             )
             .putBoolean("assistWakeWordEnabled", cfg.assistWakeWordEnabled)
             .putBoolean("assistWakeWordScreenOnly", cfg.assistWakeWordScreenOnly)
@@ -171,6 +209,10 @@ class ConfigStore(context: Context) {
         includeScreen: Boolean? = null,
         edgeGestureEnabled: Boolean? = null,
         edgeCorner: Int? = null,
+        edgePositionPct: Int? = null,
+        edgeLengthDp: Int? = null,
+        edgeWidthDp: Int? = null,
+        edgeDirections: Int? = null,
         wakeWordEnabled: Boolean? = null,
         wakeWordScreenOnly: Boolean? = null,
         wakeWordSensitivity: Int? = null,
@@ -188,9 +230,42 @@ class ConfigStore(context: Context) {
             editor.putInt(
                 "assistEdgeCorner",
                 edgeCorner.coerceIn(
-                    AssistEdgeGestureService.CORNER_BOTTOM_LEFT,
-                    AssistEdgeGestureService.CORNER_BOTTOM_RIGHT
+                    AssistEdgeGestureService.SIDE_LEFT_UPPER,
+                    AssistEdgeGestureService.SIDE_RIGHT_UPPER
                 )
+            )
+        }
+        if (edgePositionPct != null) {
+            editor.putInt(
+                "assistEdgePositionPct",
+                edgePositionPct.coerceIn(
+                    AssistEdgeGestureService.MIN_POSITION_PCT,
+                    AssistEdgeGestureService.MAX_POSITION_PCT
+                )
+            )
+        }
+        if (edgeLengthDp != null) {
+            editor.putInt(
+                "assistEdgeLengthDp",
+                edgeLengthDp.coerceIn(
+                    AssistEdgeGestureService.MIN_LENGTH_DP,
+                    AssistEdgeGestureService.MAX_LENGTH_DP
+                )
+            )
+        }
+        if (edgeWidthDp != null) {
+            editor.putInt(
+                "assistEdgeWidthDp",
+                edgeWidthDp.coerceIn(
+                    AssistEdgeGestureService.MIN_WIDTH_DP,
+                    AssistEdgeGestureService.MAX_WIDTH_DP
+                )
+            )
+        }
+        if (edgeDirections != null) {
+            editor.putInt(
+                "assistEdgeDirections",
+                AssistEdgeGestureService.normalizeDirections(edgeDirections)
             )
         }
         if (wakeWordEnabled != null) editor.putBoolean("assistWakeWordEnabled", wakeWordEnabled)

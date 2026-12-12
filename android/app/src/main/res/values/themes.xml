@@ -3,8 +3,10 @@
     <style name="Theme.HakimiRemote" parent="Theme.Material3.DayNight.NoActionBar">
         <item name="colorPrimary">@color/apple_blue</item>
         <item name="colorOnPrimary">#FFFFFF</item>
-        <item name="colorSecondary">@color/apple_surface_subtle</item>
-        <item name="colorOnSecondary">@color/apple_label</item>
+        <item name="colorSecondary">@color/apple_blue</item>
+        <item name="colorOnSecondary">#FFFFFF</item>
+        <item name="colorAccent">@color/apple_blue</item>
+        <item name="colorControlActivated">@color/apple_blue</item>
         <item name="colorSurface">@color/apple_card</item>
         <item name="colorOnSurface">@color/apple_label</item>
         <item name="android:windowBackground">@color/apple_canvas</item>

@@ -385,7 +385,7 @@
                         <TextView
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
-                            android:text="隐形角落斜滑"
+                            android:text="隐形侧边呼出"
                             android:textColor="@color/apple_label"
                             android:textSize="15sp" />
 
@@ -393,7 +393,7 @@
                             android:id="@+id/tvAssistEdgeGestureSub"
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
-                            android:text="左下角向右上斜滑，不挡侧边返回与原子工作台"
+                            android:text="左侧偏上向内轻滑呼出，完整保留右侧返回与顶部下拉"
                             android:textColor="@color/apple_label_secondary"
                             android:textSize="12sp" />
                     </LinearLayout>
@@ -408,7 +408,7 @@
                         app:trackTint="@color/ios_switch_track" />
                 </LinearLayout>
 
-                <!-- Sub-row: Corner picker (visible when corner swipe enabled) -->
+                <!-- Sub-row: Safe upper-edge side picker (visible when edge swipe enabled) -->
                 <LinearLayout
                     android:id="@+id/layoutAssistEdgeCorner"
                     android:layout_width="match_parent"
@@ -441,7 +441,7 @@
                             android:layout_height="wrap_content"
                             android:layout_marginEnd="10dp"
                             android:layout_weight="1"
-                            android:text="触发角落"
+                            android:text="热区与手势设置"
                             android:textColor="@color/apple_label"
                             android:textSize="14.5sp" />
 
@@ -449,8 +449,8 @@
                             android:id="@+id/tvAssistEdgeCornerValue"
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
-                            android:text="左下角（推荐） ›"
-                            android:textColor="@color/apple_label_secondary"
+                            android:text="位置·长宽·方向 ›"
+                            android:textColor="@color/apple_blue"
                             android:textSize="13.5sp" />
                     </LinearLayout>
                 </LinearLayout>

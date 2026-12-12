@@ -289,62 +289,51 @@ class WakeWordAndFlClashTest {
     }
 
     @Test
-    fun cornerSwipeDetectorMatchesAllFourCornersAndRejectsStraightEdgeSwipes() {
+    fun customizableEdgeSwipeRespectsDirectionMaskSideAndSafePositionTrack() {
         val d = 2.0f // 2px per dp
-        // Bottom-left: swipe up-right (dx > 0, dy < 0)
-        assertTrue(
-            AssistEdgeGestureService.isCornerDiagonalTrigger(
-                AssistEdgeGestureService.CORNER_BOTTOM_LEFT,
-                downX = 10f, downY = 1000f, curX = 120f, curY = 890f, density = d
-            )
-        )
-        // Reject straight horizontal back swipe from bottom-left
-        assertFalse(
-            AssistEdgeGestureService.isCornerDiagonalTrigger(
-                AssistEdgeGestureService.CORNER_BOTTOM_LEFT,
-                downX = 10f, downY = 1000f, curX = 180f, curY = 990f, density = d
-            )
-        )
-        // Reject straight vertical swipe from bottom-left
-        assertFalse(
-            AssistEdgeGestureService.isCornerDiagonalTrigger(
-                AssistEdgeGestureService.CORNER_BOTTOM_LEFT,
-                downX = 10f, downY = 1000f, curX = 20f, curY = 820f, density = d
-            )
-        )
-        // Top-left: swipe down-right (dx > 0, dy > 0)
-        assertTrue(
-            AssistEdgeGestureService.isCornerDiagonalTrigger(
-                AssistEdgeGestureService.CORNER_TOP_LEFT,
-                downX = 10f, downY = 10f, curX = 120f, curY = 120f, density = d
-            )
-        )
-        assertFalse(
-            AssistEdgeGestureService.isCornerDiagonalTrigger(
-                AssistEdgeGestureService.CORNER_TOP_LEFT,
-                downX = 10f, downY = 10f, curX = 120f, curY = 20f, density = d
-            )
-        )
-        // Top-right: swipe down-left (dx < 0, dy > 0)
-        assertTrue(
-            AssistEdgeGestureService.isCornerDiagonalTrigger(
-                AssistEdgeGestureService.CORNER_TOP_RIGHT,
-                downX = 1000f, downY = 10f, curX = 890f, curY = 120f, density = d
-            )
-        )
-        // Bottom-right: swipe up-left (dx < 0, dy < 0)
-        assertTrue(
-            AssistEdgeGestureService.isCornerDiagonalTrigger(
-                AssistEdgeGestureService.CORNER_BOTTOM_RIGHT,
-                downX = 1000f, downY = 1000f, curX = 890f, curY = 890f, density = d
-            )
-        )
-        // Reject short accidental corner tap
-        assertFalse(
-            AssistEdgeGestureService.isCornerDiagonalTrigger(
-                AssistEdgeGestureService.CORNER_BOTTOM_RIGHT,
-                downX = 1000f, downY = 1000f, curX = 960f, curY = 960f, density = d
-            )
-        )
+        val allDirs = AssistEdgeGestureService.DIR_ALL
+        val straightOnly = AssistEdgeGestureService.DIR_STRAIGHT
+        val upOnly = AssistEdgeGestureService.DIR_UP
+        val downOnly = AssistEdgeGestureService.DIR_DOWN
+        val straightAndUp = AssistEdgeGestureService.DIR_STRAIGHT or AssistEdgeGestureService.DIR_UP
+
+        // Left side: straight right, diagonal up-right, diagonal down-right all match DIR_ALL
+        assertTrue(AssistEdgeGestureService.isEdgeSwipeTrigger(AssistEdgeGestureService.SIDE_LEFT_UPPER, allDirs, 10f, 400f, 110f, 405f, d))
+        assertTrue(AssistEdgeGestureService.isEdgeSwipeTrigger(AssistEdgeGestureService.SIDE_LEFT_UPPER, allDirs, 10f, 400f, 110f, 300f, d))
+        assertTrue(AssistEdgeGestureService.isEdgeSwipeTrigger(AssistEdgeGestureService.SIDE_LEFT_UPPER, allDirs, 10f, 400f, 110f, 500f, d))
+        // Pure vertical scroll rejected even with DIR_ALL
+        assertFalse(AssistEdgeGestureService.isEdgeSwipeTrigger(AssistEdgeGestureService.SIDE_LEFT_UPPER, allDirs, 10f, 400f, 25f, 650f, d))
+        assertFalse(AssistEdgeGestureService.isEdgeSwipeTrigger(AssistEdgeGestureService.SIDE_LEFT_UPPER, allDirs, 10f, 400f, 80f, 700f, d))
+
+        // Straight-only rejects 45-degree up & down diagonals
+        assertTrue(AssistEdgeGestureService.isEdgeSwipeTrigger(AssistEdgeGestureService.SIDE_LEFT_UPPER, straightOnly, 10f, 400f, 110f, 400f, d))
+        assertFalse(AssistEdgeGestureService.isEdgeSwipeTrigger(AssistEdgeGestureService.SIDE_LEFT_UPPER, straightOnly, 10f, 400f, 110f, 300f, d))
+        assertFalse(AssistEdgeGestureService.isEdgeSwipeTrigger(AssistEdgeGestureService.SIDE_LEFT_UPPER, straightOnly, 10f, 400f, 110f, 500f, d))
+
+        // Diagonal-up only accepts up-right, rejects straight & down-right
+        assertTrue(AssistEdgeGestureService.isEdgeSwipeTrigger(AssistEdgeGestureService.SIDE_LEFT_UPPER, upOnly, 10f, 400f, 110f, 300f, d))
+        assertFalse(AssistEdgeGestureService.isEdgeSwipeTrigger(AssistEdgeGestureService.SIDE_LEFT_UPPER, upOnly, 10f, 400f, 110f, 400f, d))
+        assertFalse(AssistEdgeGestureService.isEdgeSwipeTrigger(AssistEdgeGestureService.SIDE_LEFT_UPPER, upOnly, 10f, 400f, 110f, 500f, d))
+
+        // Diagonal-down only accepts down-right, rejects up-right
+        assertTrue(AssistEdgeGestureService.isEdgeSwipeTrigger(AssistEdgeGestureService.SIDE_LEFT_UPPER, downOnly, 10f, 400f, 110f, 500f, d))
+        assertFalse(AssistEdgeGestureService.isEdgeSwipeTrigger(AssistEdgeGestureService.SIDE_LEFT_UPPER, downOnly, 10f, 400f, 110f, 300f, d))
+
+        // Straight + Up accepts straight & up, rejects down
+        assertTrue(AssistEdgeGestureService.isEdgeSwipeTrigger(AssistEdgeGestureService.SIDE_LEFT_UPPER, straightAndUp, 10f, 400f, 110f, 400f, d))
+        assertTrue(AssistEdgeGestureService.isEdgeSwipeTrigger(AssistEdgeGestureService.SIDE_LEFT_UPPER, straightAndUp, 10f, 400f, 110f, 300f, d))
+        assertFalse(AssistEdgeGestureService.isEdgeSwipeTrigger(AssistEdgeGestureService.SIDE_LEFT_UPPER, straightAndUp, 10f, 400f, 110f, 500f, d))
+
+        // Right side: inward left works; outward right rejected
+        assertTrue(AssistEdgeGestureService.isEdgeSwipeTrigger(AssistEdgeGestureService.SIDE_RIGHT_UPPER, upOnly, 1000f, 400f, 900f, 300f, d))
+        assertFalse(AssistEdgeGestureService.isEdgeSwipeTrigger(AssistEdgeGestureService.SIDE_RIGHT_UPPER, allDirs, 1000f, 400f, 1100f, 400f, d))
+
+        // Vertical position track stays cleanly inside safe top/bottom bounds
+        val top0 = AssistEdgeGestureService.computeZoneTopPx(2304, 300, 0, 2.5f)
+        val top50 = AssistEdgeGestureService.computeZoneTopPx(2304, 300, 50, 2.5f)
+        val top100 = AssistEdgeGestureService.computeZoneTopPx(2304, 300, 100, 2.5f)
+        assertTrue(top0 >= 120)
+        assertTrue(top50 > top0 && top50 < top100)
+        assertTrue(top100 + 300 <= 2304 - 60)
     }
 }
