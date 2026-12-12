@@ -89,7 +89,9 @@ class MainActivity : AppCompatActivity() {
     private var selectedMode: String = ConfigStore.MODE_SSH
     private var autoOpenOnConnect = false
     private var stayOnConfig = false
-    private var didAttemptColdReconnect = false
+    private var isFreshCreateLaunch = true
+    private var pendingPreferWorkspace = false
+    private var pendingLauncherMainReentry = false
     private var availableRelease: ReleaseInfo? = null
     private var logExpanded = false
     private var localAdvancedExpanded = false
@@ -353,8 +355,12 @@ class MainActivity : AppCompatActivity() {
         }
 
         stayOnConfig = intent.getBooleanExtra(EXTRA_STAY_ON_CONFIG, false)
+        pendingPreferWorkspace = intent.getBooleanExtra(EXTRA_PREFER_WORKSPACE, false)
+        isFreshCreateLaunch = true
+        pendingLauncherMainReentry = false
         val initialCfg = store.load()
         populateForm(initialCfg)
+        FlClashAutoStarter.ensureStartedAsync(this)
         runSilentStartupUpdateCheck()
     }
 
@@ -365,14 +371,16 @@ class MainActivity : AppCompatActivity() {
             intent.getBooleanExtra(EXTRA_STAY_ON_CONFIG, false) -> {
                 stayOnConfig = true
                 autoOpenOnConnect = false
+                pendingPreferWorkspace = false
+                pendingLauncherMainReentry = false
             }
             intent.getBooleanExtra(EXTRA_PREFER_WORKSPACE, false) -> {
                 stayOnConfig = false
+                pendingPreferWorkspace = true
+                pendingLauncherMainReentry = false
             }
             intent.action == Intent.ACTION_MAIN -> {
-                if (SshTunnelService.snapshot.phase == TunnelPhase.CONNECTED) {
-                    stayOnConfig = false
-                }
+                pendingLauncherMainReentry = true
             }
         }
     }
@@ -385,9 +393,30 @@ class MainActivity : AppCompatActivity() {
         refreshWakeWordUi()
         refreshAutoFlClashUi()
         AppUpdater.resumePendingInstallIfPermitted(this)
-        val allowCold = !didAttemptColdReconnect
-        didAttemptColdReconnect = true
-        maybeAutoResumeOrConnect(store.load(), allowColdReconnect = allowCold)
+
+        val fresh = isFreshCreateLaunch
+        val preferWs = pendingPreferWorkspace
+        val launcherReentry = pendingLauncherMainReentry
+        isFreshCreateLaunch = false
+        pendingPreferWorkspace = false
+        pendingLauncherMainReentry = false
+
+        val snap = SshTunnelService.snapshot
+        val connectedPort = if (snap.phase == TunnelPhase.CONNECTED && snap.localPort > 0) snap.localPort else 0
+        if (WorkspaceNavPolicy.shouldAutoOpenWorkspaceFromMain(
+                isFreshCreate = fresh,
+                explicitStayOnConfig = stayOnConfig,
+                explicitPreferWorkspace = preferWs,
+                isLauncherMainReentry = launcherReentry,
+                workspaceAlive = WebWorkspaceActivity.isInstanceAlive,
+                lastForegroundWasWorkspace = WorkspaceNavPolicy.lastForegroundWasWorkspace,
+                connectedPort = connectedPort
+            )
+        ) {
+            openWorkspace(connectedPort)
+            return
+        }
+        WorkspaceNavPolicy.markConfigForeground()
     }
 
     override fun onRequestPermissionsResult(
@@ -408,27 +437,6 @@ class MainActivity : AppCompatActivity() {
                 Toast.makeText(this, "未授予麦克风权限，无法开启「嘿 Gemini」语音唤醒", Toast.LENGTH_LONG).show()
             }
             refreshWakeWordUi()
-        }
-    }
-
-    private fun maybeAutoResumeOrConnect(cfg: TunnelConfig, allowColdReconnect: Boolean) {
-        if (stayOnConfig) return
-        FlClashAutoStarter.ensureStartedAsync(this)
-        val snap = SshTunnelService.snapshot
-        when {
-            snap.phase == TunnelPhase.CONNECTED && snap.localPort > 0 -> {
-                openWorkspace(snap.localPort)
-            }
-            snap.phase == TunnelPhase.CONNECTING -> {
-                autoOpenOnConnect = true
-            }
-            allowColdReconnect &&
-                snap.phase == TunnelPhase.DISCONNECTED &&
-                !SshTunnelService.lastDisconnectWasManual &&
-                cfg.isReadyForAutoConnect() -> {
-                autoOpenOnConnect = true
-                SshTunnelService.startTunnel(this)
-            }
         }
     }
 

@@ -8,6 +8,49 @@ import org.json.JSONObject
  */
 object WorkspaceNavPolicy {
 
+    @Volatile
+    var lastForegroundWasWorkspace: Boolean = false
+        private set
+
+    fun markWorkspaceForeground() {
+        lastForegroundWasWorkspace = true
+    }
+
+    fun markConfigForeground() {
+        lastForegroundWasWorkspace = false
+    }
+
+    fun clearWorkspaceIfDestroyed() {
+        lastForegroundWasWorkspace = false
+    }
+
+    /**
+     * Pure launch/resume routing rule for [MainActivity]:
+     * - Cold launch / after killing task from Recents (`isFreshCreate == true`, or
+     *   `workspaceAlive == false`): ALWAYS stay on Config page (never auto-start engine, never
+     *   auto-jump into WebWorkspaceActivity) unless an explicit notification intent asked for
+     *   workspace (`explicitPreferWorkspace == true`).
+     * - Returning from background while user was on Config page (`lastForegroundWasWorkspace == false`):
+     *   ALWAYS stay on Config page.
+     * - Returning from background while user was in WebWorkspaceActivity (`workspaceAlive == true`
+     *   && `lastForegroundWasWorkspace == true`) and launcher routes `ACTION_MAIN` to MainActivity:
+     *   restore WebWorkspaceActivity seamlessly.
+     */
+    fun shouldAutoOpenWorkspaceFromMain(
+        isFreshCreate: Boolean,
+        explicitStayOnConfig: Boolean,
+        explicitPreferWorkspace: Boolean,
+        isLauncherMainReentry: Boolean,
+        workspaceAlive: Boolean,
+        lastForegroundWasWorkspace: Boolean,
+        connectedPort: Int
+    ): Boolean {
+        if (explicitStayOnConfig || connectedPort <= 0) return false
+        if (explicitPreferWorkspace) return true
+        if (isFreshCreate) return false
+        return isLauncherMainReentry && workspaceAlive && lastForegroundWasWorkspace
+    }
+
     fun buildTargetUrl(port: Int, cascadeId: String?): String {
         val cid = cascadeId?.trim().orEmpty()
         return if (cid.isNotEmpty()) {

@@ -336,4 +336,80 @@ class WakeWordAndFlClashTest {
         assertTrue(top50 > top0 && top50 < top100)
         assertTrue(top100 + 300 <= 2304 - 60)
     }
+
+    @Test
+    fun mainActivityLaunchPolicyRespectsConfigVsWorkspaceBackgroundAndKilledState() {
+        // 1. Cold launch / killed from Recents -> ALWAYS stay on Config page even if service port is alive
+        assertFalse(
+            WorkspaceNavPolicy.shouldAutoOpenWorkspaceFromMain(
+                isFreshCreate = true,
+                explicitStayOnConfig = false,
+                explicitPreferWorkspace = false,
+                isLauncherMainReentry = false,
+                workspaceAlive = false,
+                lastForegroundWasWorkspace = false,
+                connectedPort = 18081
+            )
+        )
+        // 2. Backgrounded on Config page -> returning via launcher MUST stay on Config page
+        assertFalse(
+            WorkspaceNavPolicy.shouldAutoOpenWorkspaceFromMain(
+                isFreshCreate = false,
+                explicitStayOnConfig = false,
+                explicitPreferWorkspace = false,
+                isLauncherMainReentry = true,
+                workspaceAlive = true,
+                lastForegroundWasWorkspace = false,
+                connectedPort = 18081
+            )
+        )
+        // 3. Backgrounded inside WebWorkspaceActivity -> launcher re-entry resumes Workspace
+        assertTrue(
+            WorkspaceNavPolicy.shouldAutoOpenWorkspaceFromMain(
+                isFreshCreate = false,
+                explicitStayOnConfig = false,
+                explicitPreferWorkspace = false,
+                isLauncherMainReentry = true,
+                workspaceAlive = true,
+                lastForegroundWasWorkspace = true,
+                connectedPort = 18081
+            )
+        )
+        // 4. Task killed (WebWorkspaceActivity destroyed) -> stay on Config page
+        assertFalse(
+            WorkspaceNavPolicy.shouldAutoOpenWorkspaceFromMain(
+                isFreshCreate = false,
+                explicitStayOnConfig = false,
+                explicitPreferWorkspace = false,
+                isLauncherMainReentry = true,
+                workspaceAlive = false,
+                lastForegroundWasWorkspace = true,
+                connectedPort = 18081
+            )
+        )
+        // 5. Explicit notification tap (EXTRA_PREFER_WORKSPACE) -> open Workspace when connected
+        assertTrue(
+            WorkspaceNavPolicy.shouldAutoOpenWorkspaceFromMain(
+                isFreshCreate = true,
+                explicitStayOnConfig = false,
+                explicitPreferWorkspace = true,
+                isLauncherMainReentry = false,
+                workspaceAlive = false,
+                lastForegroundWasWorkspace = false,
+                connectedPort = 18081
+            )
+        )
+        // 6. Explicit EXTRA_STAY_ON_CONFIG -> always stay on Config
+        assertFalse(
+            WorkspaceNavPolicy.shouldAutoOpenWorkspaceFromMain(
+                isFreshCreate = false,
+                explicitStayOnConfig = true,
+                explicitPreferWorkspace = false,
+                isLauncherMainReentry = true,
+                workspaceAlive = true,
+                lastForegroundWasWorkspace = true,
+                connectedPort = 18081
+            )
+        )
+    }
 }

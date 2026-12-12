@@ -37,6 +37,10 @@ class WebWorkspaceActivity : AppCompatActivity() {
     companion object {
         const val EXTRA_PORT = "extra_local_port"
         const val EXTRA_CASCADE_ID = "extra_cascade_id"
+
+        @Volatile
+        var isInstanceAlive: Boolean = false
+            private set
     }
 
     private lateinit var rootWorkspace: View
@@ -91,6 +95,7 @@ class WebWorkspaceActivity : AppCompatActivity() {
     @SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        isInstanceAlive = true
         WindowCompat.setDecorFitsSystemWindows(window, false)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             window.attributes = window.attributes.apply {
@@ -458,6 +463,7 @@ class WebWorkspaceActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        WorkspaceNavPolicy.markWorkspaceForeground()
         applySystemBarMode(store.load().hideStatusBar)
         FlClashAutoStarter.ensureStartedAsync(this)
         AppUpdater.resumePendingInstallIfPermitted(this)
@@ -658,6 +664,8 @@ class WebWorkspaceActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        isInstanceAlive = false
+        WorkspaceNavPolicy.clearWorkspaceIfDestroyed()
         try {
             pendingWebPermissionRequest?.deny()
         } catch (_: Throwable) {

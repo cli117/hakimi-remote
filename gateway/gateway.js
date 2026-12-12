@@ -22,7 +22,7 @@ const net = require('net');
 const crypto = require('crypto');
 const { execFileSync, spawn } = require('child_process');
 
-const GATEWAY_VERSION = '1.4.1';
+const GATEWAY_VERSION = '1.4.2';
 const DEFAULT_GATEWAY_PORT = 18080;
 const DEFAULT_HAKIMI_ASAR = '/Applications/哈基米.app/Contents/Resources/app.asar';
 const HUB_CACHE_TTL_MS = 5000;
