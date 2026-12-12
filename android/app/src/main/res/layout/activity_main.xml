@@ -1501,5 +1501,83 @@
                 </LinearLayout>
             </com.google.android.material.card.MaterialCardView>
         </LinearLayout>
+
+        <!-- Section Header: 更多工具 (low-profile optional extensions) -->
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="16dp"
+            android:layout_marginTop="24dp"
+            android:layout_marginBottom="8dp"
+            android:text="更多工具"
+            android:textColor="@color/apple_label_secondary"
+            android:textSize="13sp" />
+
+        <com.google.android.material.card.MaterialCardView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            app:cardBackgroundColor="@color/apple_card"
+            app:cardCornerRadius="20dp"
+            app:cardElevation="0.5dp"
+            app:strokeColor="@color/apple_card_stroke"
+            app:strokeWidth="0.5dp">
+
+            <LinearLayout
+                android:id="@+id/rowT3Tunnel"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:background="?attr/selectableItemBackground"
+                android:gravity="center_vertical"
+                android:minHeight="56dp"
+                android:orientation="horizontal"
+                android:paddingHorizontal="16dp"
+                android:paddingVertical="10dp">
+
+                <ImageView
+                    android:layout_width="30dp"
+                    android:layout_height="30dp"
+                    android:contentDescription="T3 Code 隧道"
+                    android:src="@drawable/ic_t3_shortcut" />
+
+                <LinearLayout
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="14dp"
+                    android:layout_marginEnd="10dp"
+                    android:layout_weight="1"
+                    android:orientation="vertical">
+
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="T3 Code 快捷隧道"
+                        android:textColor="@color/apple_label"
+                        android:textSize="15sp" />
+
+                    <TextView
+                        android:id="@+id/tvT3State"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="可选 · 复用 SSH 密钥转发端口"
+                        android:textColor="@color/apple_label_secondary"
+                        android:textSize="12sp" />
+                </LinearLayout>
+
+                <View
+                    android:id="@+id/vT3StatusDot"
+                    android:layout_width="8dp"
+                    android:layout_height="8dp"
+                    android:layout_marginEnd="6dp"
+                    android:background="@drawable/ic_status_dot" />
+
+                <TextView
+                    android:id="@+id/tvT3RowAction"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="管理 ›"
+                    android:textColor="@color/apple_label_secondary"
+                    android:textSize="13.5sp" />
+            </LinearLayout>
+        </com.google.android.material.card.MaterialCardView>
     </LinearLayout>
 </ScrollView>

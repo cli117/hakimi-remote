@@ -37,6 +37,10 @@ data class TunnelConfig(
     val autoStartFlClash: Boolean = true,
     val assistModelId: String = "",
     val assistModelLabel: String = "",
+    val t3Forwards: String = ConfigStore.DEFAULT_T3_FORWARDS,
+    val t3SshHost: String = "",
+    val t3SshPort: Int = 0,
+    val t3SshUser: String = "",
     val updateRepo: String = BuildConfig.DEFAULT_UPDATE_REPO
 ) {
     fun isLocalMode(): Boolean = connectionMode == ConfigStore.MODE_LOCAL
@@ -58,6 +62,7 @@ class ConfigStore(context: Context) {
         const val MODE_LOCAL = "local"
         const val DEFAULT_LOCAL_PORT = 18081
         const val DEFAULT_LOCAL_WORKSPACE = "/data/data/com.termux/files/home/workspace"
+        const val DEFAULT_T3_FORWARDS = "3773:3773"
     }
 
     private val prefs = context.getSharedPreferences("hakimi_remote_cfg_v1", Context.MODE_PRIVATE)
@@ -107,6 +112,13 @@ class ConfigStore(context: Context) {
         autoStartFlClash = prefs.getBoolean("autoStartFlClash", true),
         assistModelId = prefs.getString("assistModelId", "") ?: "",
         assistModelLabel = prefs.getString("assistModelLabel", "") ?: "",
+        t3Forwards = prefs.getString("t3Forwards", DEFAULT_T3_FORWARDS)
+            ?.trim()
+            .takeUnless { it.isNullOrEmpty() }
+            ?: DEFAULT_T3_FORWARDS,
+        t3SshHost = prefs.getString("t3SshHost", "")?.trim() ?: "",
+        t3SshPort = prefs.getInt("t3SshPort", 0).let { if (it in 1..65535) it else 0 },
+        t3SshUser = prefs.getString("t3SshUser", "")?.trim() ?: "",
         updateRepo = prefs.getString("updateRepo", BuildConfig.DEFAULT_UPDATE_REPO)
             ?.trim()
             .takeUnless { it.isNullOrEmpty() }
@@ -182,8 +194,28 @@ class ConfigStore(context: Context) {
             .putBoolean("autoStartFlClash", cfg.autoStartFlClash)
             .putString("assistModelId", cfg.assistModelId.trim())
             .putString("assistModelLabel", cfg.assistModelLabel.trim())
+            .putString("t3Forwards", cfg.t3Forwards.trim().ifEmpty { DEFAULT_T3_FORWARDS })
+            .putString("t3SshHost", cfg.t3SshHost.trim())
+            .putInt("t3SshPort", if (cfg.t3SshPort in 1..65535) cfg.t3SshPort else 0)
+            .putString("t3SshUser", cfg.t3SshUser.trim())
             .putString("updateRepo", cfg.updateRepo.trim().ifEmpty { BuildConfig.DEFAULT_UPDATE_REPO })
             .apply()
+    }
+
+    fun saveT3Prefs(
+        forwards: String? = null,
+        sshHost: String? = null,
+        sshPort: Int? = null,
+        sshUser: String? = null
+    ) {
+        val editor = prefs.edit()
+        if (forwards != null) {
+            editor.putString("t3Forwards", forwards.trim().ifEmpty { DEFAULT_T3_FORWARDS })
+        }
+        if (sshHost != null) editor.putString("t3SshHost", sshHost.trim())
+        if (sshPort != null) editor.putInt("t3SshPort", if (sshPort in 1..65535) sshPort else 0)
+        if (sshUser != null) editor.putString("t3SshUser", sshUser.trim())
+        editor.apply()
     }
 
     fun saveConnectionMode(mode: String) {
@@ -319,6 +351,10 @@ class ConfigStore(context: Context) {
             publicKeyOpenSsh = if (obj.has("publicKeyOpenSsh")) obj.optString("publicKeyOpenSsh", cur.publicKeyOpenSsh) else cur.publicKeyOpenSsh,
             passphrase = if (obj.has("passphrase")) obj.optString("passphrase", cur.passphrase) else cur.passphrase,
             hideStatusBar = if (obj.has("hideStatusBar")) obj.optBoolean("hideStatusBar", cur.hideStatusBar) else cur.hideStatusBar,
+            t3Forwards = if (obj.has("t3Forwards")) obj.optString("t3Forwards", cur.t3Forwards) else cur.t3Forwards,
+            t3SshHost = if (obj.has("t3SshHost")) obj.optString("t3SshHost", cur.t3SshHost) else cur.t3SshHost,
+            t3SshPort = if (obj.has("t3SshPort")) obj.optInt("t3SshPort", cur.t3SshPort) else cur.t3SshPort,
+            t3SshUser = if (obj.has("t3SshUser")) obj.optString("t3SshUser", cur.t3SshUser) else cur.t3SshUser,
             updateRepo = if (obj.has("updateRepo")) obj.optString("updateRepo", cur.updateRepo) else cur.updateRepo
         )
         save(updated)

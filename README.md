@@ -133,6 +133,169 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 
 ---
 
+## 扩展工具：T3 Code 独立 SSH 隧道（可选）
+
+如果你同时在电脑上使用 [T3 Code](https://github.com/pingdotgg/t3code)，但所处办公/企业网络限制了 `cloudflared`（T3 Connect 无法连通），且电脑之间或手机到电脑存在内网隔离，可以直接用「哈基米远程」最底部 **「更多工具 → T3 Code 快捷隧道」** 替代 `cloudflared`（入口收在最底部，不干扰不用 T3 Code 的用户）。
+
+### 核心特点
+- **零 Termux 依赖、独立启停**：直接复用「哈基米远程」已保存的 Ed25519 私钥与 SSH 配置，走独立前台服务（独立通知栏，点 **「断开」** 即彻底退出释放连接，无全局 wake-lock），不影响「哈基米」的远程 SSH 模式或本机模式。
+- **一键桌面快捷方式**：在管理弹窗点 **「固定到桌面」**（或长按应用图标拖出 **「启动 T3」**），日常点图标即自动建隧道并拉起 T3 Code App；不需要时直接移出桌面图标即可。
+- **多设备、多电脑并发互不干扰**：手机、平板、甚至另一台电脑都可以同时通过同一台中转机连接多台目标电脑，端口完全隔离。
+
+### 网络拓扑（中转机 + 反向隧道方案）
+
+当手机/平板无法直连目标电脑，但能通过公司内网 / VPN 访问一台 SSH 中转机（如内网开发机 / Devbox / 云主机 `<JUMP_HOST>`）时，推荐使用以下拓扑：
+
+```text
+  电脑 A（例如主力机 / 家里 Mac）                中转机 / Devbox (<JUMP_HOST>)               Android 手机 / 平板（及电脑 A）
+  127.0.0.1:3773 ◀═══(launchd 反向隧道 -R)═══▶ 127.0.0.1:13773 ◀═══┐
+                                                                    ├──(单条 SSH -L)═══▶ 哈基米远程 T3 隧道
+  电脑 B（例如办公机 / 公司 Mac）                                     │                    ├── 127.0.0.1:3773 (连电脑 A)
+  127.0.0.1:3773 ◀═══(launchd 反向隧道 -R)═══▶ 127.0.0.1:13774 ◀═══┘                    └── 127.0.0.1:3774 (连电脑 B)
+                                                                                          ↓
+                                                                                    T3 Code App 直接配对 127.0.0.1:3773 / :3774
+```
+
+- **为什么有 `3773`、`3774` 和 `13773`、`13774`？**
+  - 每台目标电脑上的 T3 Code 服务端都默认只监听自己的 `127.0.0.1:3773`。
+  - 为了避免多台电脑挂到同一台中转机时端口撞车，在中转机侧分别占用不同回环端口（如电脑 A 用 `13773`，电脑 B 用 `13774`）。
+  - 手机/平板本地也用不同回环端口区分目标电脑（`3773 -> 13773` 连电脑 A，`3774 -> 13774` 连电脑 B）；如果只有一台电脑直连（无需中转机），直接用默认 `3773:3773` 即可。
+
+---
+
+### 场景 1：单台电脑直连（默认 `3773:3773`）
+
+适合手机与目标电脑在同一局域网或可通过 Tailscale / ZeroTier 直接 SSH 连通的场景：
+
+1. 目标电脑启动 T3 Code（桌面端或 `t3 service install`），确认监听 `127.0.0.1:3773`。
+2. 在「哈基米远程」底部点 **「更多工具 → T3 Code 快捷隧道」**，保持默认规则 `3773:3773`（SSH 主机留空将自动复用已保存的跳板机或目标主机，也可在「端口与主机配置」单独指定）。
+3. 点击 **「启动 T3」**，自动跳转进入 T3 Code App 后，手动添加服务器 `http://127.0.0.1:3773` 并输入目标电脑运行 `t3 pair` 得到的配对码即可。
+
+---
+
+### 场景 2：企业内网 / 多台电脑经中转机（Devbox / Jump Host）完整配置
+
+适合 **禁用 `cloudflared`、电脑间存在终端隔离、需通过中转机管理 1 台或多台电脑** 的完整方案：
+
+#### 第 1 步：确认中转机免密 SSH（免每日 `kinit`）
+1. 若中转机（如部分内网开发机 / Devbox）默认关闭公钥登录，在中转机 `/etc/ssh/sshd_config` 开启 `PubkeyAuthentication yes` 并重载 `sshd`。
+2. 将以下公钥全部写入中转机的 `~/.ssh/authorized_keys`（权限 `600`，`~/.ssh` 权限 `700`）：
+   - 每台目标电脑的 SSH 公钥（用于电脑向中转机自动维护反向隧道）；
+   - 手机/平板「哈基米远程」生成的 `hakimi-android` 公钥（用于手机连中转机）。
+
+#### 第 2 步：配置目标电脑上的 T3 Code 服务端
+- **桌面端与后台服务二选一（避免互斥报错）**：
+  - 长期放工位无人值守的电脑，建议安装后台服务：`t3 service install`（开机自启、锁屏不断）；
+  - 需要日常在本机用 T3 桌面客户端的电脑，保持桌面端常驻即可；
+  - **注意**：同一台电脑不能在同一个默认 `T3CODE_HOME` 下同时运行桌面端和 `t3 service`，否则会弹出 `This T3 home is unavailable`。如需从后台服务切回桌面端，执行 `t3 service uninstall` 后再打开桌面端。
+- **本地网络代理（若模型/Provider 需走本机代理）**：
+  - 若目标电脑需要经本机代理（如 `http://127.0.0.1:<PROXY_PORT>`）访问模型 API，请确保 T3 进程拿到 `HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY` 与 `NO_PROXY=127.0.0.1,localhost` 环境变量；使用 `t3 service`（`launchd` 托管）时，由于 `launchd` 不读取 `~/.zshrc`，需在其 LaunchAgent plist 的 `EnvironmentVariables` 中显式补充代理变量后重启服务，否则可能出现 `User location is not supported for the API use` 或请求超时。
+- **Provider CLI 版本**：如 T3 设置中提示某个 Agent CLI（如 Codex）为 `Unsupported` 或版本过旧，统一安装最新版本并确保其路径在 `PATH` 最前，随后重启 T3 服务。
+
+#### 第 3 步：在每台目标电脑配置常驻反向隧道（推荐 macOS `launchd` 自动重连）
+
+单次调试可先手工运行确认连通：
+
+```bash
+# 电脑 A（映射到中转机 127.0.0.1:13773）
+ssh -N -o BatchMode=yes -o ExitOnForwardFailure=yes \
+  -o ServerAliveInterval=30 -o ServerAliveCountMax=3 \
+  -R 127.0.0.1:13773:127.0.0.1:3773 <JUMP_USER>@<JUMP_HOST>
+
+# 电脑 B（映射到中转机 127.0.0.1:13774；若仅 1 台电脑经中转机可忽略本条）
+ssh -N -o BatchMode=yes -o ExitOnForwardFailure=yes \
+  -o ServerAliveInterval=30 -o ServerAliveCountMax=3 \
+  -R 127.0.0.1:13774:127.0.0.1:3773 <JUMP_USER>@<JUMP_HOST>
+```
+
+日常长期使用建议写成 macOS `launchd` 服务（休眠唤醒或网络波动后自动拉起，避免手动重连）。以电脑 A（端口 `13773`）为例，保存为 `~/Library/LaunchAgents/com.user.t3-reverse-tunnel.plist`（电脑 B 将 `13773` 改为 `13774`）：
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.user.t3-reverse-tunnel</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/bin/ssh</string>
+    <string>-N</string>
+    <string>-i</string>
+    <string>/Users/<MAC_USER>/.ssh/<SSH_KEY_FILE></string>
+    <string>-o</string><string>BatchMode=yes</string>
+    <string>-o</string><string>ExitOnForwardFailure=yes</string>
+    <string>-o</string><string>ServerAliveInterval=30</string>
+    <string>-o</string><string>ServerAliveCountMax=3</string>
+    <string>-R</string><string>127.0.0.1:13773:127.0.0.1:3773</string>
+    <string><JUMP_USER>@<JUMP_HOST></string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>5</integer>
+  <key>StandardOutPath</key><string>/tmp/t3-reverse-tunnel.log</string>
+  <key>StandardErrorPath</key><string>/tmp/t3-reverse-tunnel.log</string>
+</dict>
+</plist>
+```
+
+加载并检查隧道状态：
+
+```bash
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.user.t3-reverse-tunnel.plist
+
+# 登录中转机确认端口已监听（应看到 127.0.0.1:13773 / :13774 LISTEN）
+ssh <JUMP_USER>@<JUMP_HOST> "ss -ltn | grep -E '13773|13774'"
+```
+
+#### 第 4 步：在手机 / 平板「哈基米远程」配置转发规则
+1. 打开「哈基米远程」，滚到最底部点击 **「更多工具 → T3 Code 快捷隧道 → 端口与主机配置」**。
+2. 填写端口规则后保存（保存后持久化在设备本地，升级 APK 不丢失）：
+   - 仅连 1 台经中转机的电脑：`3773:13773`
+   - 同时连 2 台电脑（A + B）：`3773:13773,3774:13774`
+   - **SSH 主机 / 端口 / 用户**：如果已在首页配过中转机（`jumpHost`），**直接留空自动复用**；否则单独填写 `<JUMP_HOST>` / `22` / `<JUMP_USER>`。
+3. 也可以直接在首页点击 **「粘贴 JSON 导入」** 一次性写入 T3 配置（同样可把 `t3SshHost`/`t3SshUser` 省略以复用 `jumpHost`）：
+   ```json
+   {"t3Forwards":"3773:13773,3774:13774","t3SshHost":"<JUMP_HOST>","t3SshPort":22,"t3SshUser":"<JUMP_USER>"}
+   ```
+4. 建议点弹窗中的 **「固定到桌面」** 添加「启动 T3」图标，之后无需打开「哈基米远程」首页即可一键建隧道并跳转 T3 Code App。
+
+#### 第 5 步：在 T3 Code App 中配对各台电脑
+1. 先点 **「启动 T3」** 确认通知栏显示隧道已连接。
+2. 分别在电脑 A、电脑 B 的终端执行 `t3 pair` 获取配对码。
+3. 在手机 / 平板 T3 Code App 中选择手动添加服务器（**不要填 `trycloudflare.com` 或局域网 IP**）：
+   - 电脑 A 地址：`http://127.0.0.1:3773` + 电脑 A 配对码
+   - 电脑 B 地址：`http://127.0.0.1:3774` + 电脑 B 配对码
+4. 配对只需做一次；之后只要在能访问 `<JUMP_HOST>` 的网络（公司内网或已连公司 VPN）下，点「启动 T3」即可自动重连两台电脑。用完后下拉系统通知栏点击 **「断开」** 即可彻底退出后台隧道服务。
+
+#### 第 6 步（可选）：从电脑 A 桌面端直接远程管理电脑 B
+如果你想在电脑 A（例如家里 Mac）的 T3 桌面端里同时切换管理电脑 B（例如公司 Mac），只需在电脑 A 上再挂一条到中转机的正向转发（同样可用 `launchd` 保活）：
+
+```bash
+ssh -fNT -o BatchMode=yes -o ExitOnForwardFailure=yes \
+  -o ServerAliveInterval=30 -o ServerAliveCountMax=3 \
+  -L 127.0.0.1:3774:127.0.0.1:13774 <JUMP_USER>@<JUMP_HOST>
+```
+
+随后在电脑 A 的 T3 桌面端添加远端服务器 `http://127.0.0.1:3774` 并输入电脑 B 的 `t3 pair` 配对码，即可与手机/平板共享同一套中转链路。
+
+#### 让 AI Agent 自动帮你配好（快捷提示词）
+如果你平时使用 AI 编程助手（Antigravity / Codex / Claude Code），可以直接把本仓库 README 的这一节交给它，并告诉它你的中转机地址与要对接的电脑数量，例如：
+
+> 请阅读 `hakimi-remote` 的 `README.md` 中「扩展工具：T3 Code 独立 SSH 隧道」章节，帮我把当前电脑的 T3 Code（端口 3773）通过 `launchd` 反向隧道常驻挂载到我的中转机 `<JUMP_HOST>` 的 `13773` 端口（另一台电脑挂 `13774`），验证监听正常后，生成一段可直接粘贴到「哈基米远程」App 导入的 JSON 配置。
+
+#### T3 隧道排查速查
+
+| 现象 | 排查方式 |
+| --- | --- |
+| 日志提示 `本地端口 127.0.0.1:3773 已被占用` | 检查是否还有旧的 Termux 或其他 SSH 隧道进程占用了 `3773`，关闭旧进程（如 Termux 通知栏点 `Exit`）或更换本地端口。 |
+| 隧道显示已连接，但 T3 App 一直重连 / `Connection refused` | 登录中转机执行 `ss -ltn \| grep 1377` 确认目标电脑的反向隧道仍在线，并在目标电脑确认 T3 服务端正在监听 `127.0.0.1:3773`。 |
+| 目标电脑弹窗 `This T3 home is unavailable` | 同一台电脑不能同时对默认目录运行 `t3 service` 与桌面端；若改用桌面端请先执行 `t3 service uninstall`。 |
+| T3 调用模型报 `User location is not supported` 或网络超时 | 检查目标电脑 T3 进程是否继承了本地代理环境变量（`HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY=127.0.0.1,localhost`），`launchd` 服务需写入 plist。 |
+| 手机切后台后隧道断开 / 用完想彻底释放 | 长连建议在系统设置将「哈基米远程」电池策略设为「无限制」；用完后在通知栏点「断开」即可彻底退出前台服务。 |
+
+---
+
 ## 应用内更新与发布新版本
 
 ### 手机端更新

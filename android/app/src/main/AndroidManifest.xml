@@ -18,6 +18,7 @@
     <queries>
         <package android:name="com.termux" />
         <package android:name="com.follow.clash" />
+        <package android:name="com.t3tools.t3code" />
     </queries>
 
     <application
@@ -37,6 +38,24 @@
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <meta-data
+                android:name="android.app.shortcuts"
+                android:resource="@xml/shortcuts" />
+        </activity>
+
+        <activity
+            android:name=".T3LauncherActivity"
+            android:excludeFromRecents="true"
+            android:exported="true"
+            android:label="@string/shortcut_t3_short"
+            android:launchMode="singleTop"
+            android:noHistory="true"
+            android:taskAffinity=""
+            android:theme="@style/Theme.HakimiAssistOverlay">
+            <intent-filter>
+                <action android:name="com.hakimi.remote.action.LAUNCH_T3" />
+                <category android:name="android.intent.category.DEFAULT" />
             </intent-filter>
         </activity>
 
@@ -127,6 +146,11 @@
 
         <service
             android:name=".SshTunnelService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
+
+        <service
+            android:name=".T3TunnelService"
             android:exported="false"
             android:foregroundServiceType="dataSync" />
 

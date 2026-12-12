@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="launch_t3_tunnel"
+        android:enabled="true"
+        android:icon="@drawable/ic_t3_shortcut"
+        android:shortcutShortLabel="@string/shortcut_t3_short"
+        android:shortcutLongLabel="@string/shortcut_t3_long">
+        <intent
+            android:action="com.hakimi.remote.action.LAUNCH_T3"
+            android:targetPackage="com.hakimi.remote"
+            android:targetClass="com.hakimi.remote.T3LauncherActivity" />
+    </shortcut>
+</shortcuts>

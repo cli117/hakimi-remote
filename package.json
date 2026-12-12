@@ -1,6 +1,6 @@
 {
   "name": "hakimi-remote",
-  "version": "1.4.3",
+  "version": "1.4.4",
   "private": true,
   "description": "Standalone Android companion client and zero-dependency loopback gateway for 哈基米.app",
   "scripts": {

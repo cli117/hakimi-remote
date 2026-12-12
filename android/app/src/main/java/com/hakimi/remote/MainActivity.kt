@@ -85,9 +85,13 @@ class MainActivity : AppCompatActivity() {
     private lateinit var etGatewayPort: EditText
     private lateinit var cardUpdateBanner: View
     private lateinit var tvUpdateBannerText: TextView
+    private lateinit var vT3StatusDot: View
+    private lateinit var tvT3State: TextView
+    private lateinit var tvT3RowAction: TextView
 
     private var selectedMode: String = ConfigStore.MODE_SSH
     private var autoOpenOnConnect = false
+    private var autoLaunchT3OnConnect = false
     private var stayOnConfig = false
     private var isFreshCreateLaunch = true
     private var pendingPreferWorkspace = false
@@ -96,9 +100,18 @@ class MainActivity : AppCompatActivity() {
     private var logExpanded = false
     private var localAdvancedExpanded = false
     private var checkingLocalUpdate = false
+    private var t3Dialog: AlertDialog? = null
+    private var t3DialogStatusView: TextView? = null
+    private var t3DialogLogView: TextView? = null
+    private var t3DialogLaunchBtn: MaterialButton? = null
+    private var t3DialogStopBtn: MaterialButton? = null
 
     private val tunnelListener: (TunnelSnapshot) -> Unit = { snap ->
         runOnUiThread { renderSnapshot(snap) }
+    }
+
+    private val t3TunnelListener: (T3TunnelSnapshot) -> Unit = { snap ->
+        runOnUiThread { renderT3Snapshot(snap) }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -173,6 +186,13 @@ class MainActivity : AppCompatActivity() {
         etGatewayPort = findViewById(R.id.etGatewayPort)
         cardUpdateBanner = findViewById(R.id.cardUpdateBanner)
         tvUpdateBannerText = findViewById(R.id.tvUpdateBannerText)
+        vT3StatusDot = findViewById(R.id.vT3StatusDot)
+        tvT3State = findViewById(R.id.tvT3State)
+        tvT3RowAction = findViewById(R.id.tvT3RowAction)
+
+        findViewById<View>(R.id.rowT3Tunnel).setOnClickListener {
+            showT3TunnelPanelDialog()
+        }
 
         tvToggleLog.setOnClickListener {
             logExpanded = !logExpanded
@@ -483,10 +503,12 @@ class MainActivity : AppCompatActivity() {
     override fun onStart() {
         super.onStart()
         SshTunnelService.addListener(tunnelListener)
+        T3TunnelService.addListener(t3TunnelListener)
     }
 
     override fun onStop() {
         SshTunnelService.removeListener(tunnelListener)
+        T3TunnelService.removeListener(t3TunnelListener)
         super.onStop()
     }
 
@@ -524,6 +546,7 @@ class MainActivity : AppCompatActivity() {
         swAutoStartGw.isChecked = cfg.autoStartGateway
         refreshKeyStatus(cfg)
         switchModeUi(selectedMode, persist = false)
+        renderT3Snapshot(T3TunnelService.snapshot)
     }
 
     private fun switchModeUi(mode: String, persist: Boolean) {
@@ -1404,6 +1427,332 @@ class MainActivity : AppCompatActivity() {
             addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or Intent.FLAG_ACTIVITY_SINGLE_TOP)
         }
         startActivity(intent)
+    }
+
+    private fun launchT3FromMain() {
+        if (!T3TunnelService.launchT3App(this)) {
+            Toast.makeText(this, "T3 隧道已连通，但未检测到 T3 Code App", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun showT3TunnelPanelDialog() {
+        val d = resources.displayMetrics.density
+        val labelColor = ContextCompat.getColor(this, R.color.apple_label)
+        val subColor = ContextCompat.getColor(this, R.color.apple_label_secondary)
+        val blueColor = ContextCompat.getColor(this, R.color.apple_blue)
+        val redColor = ContextCompat.getColor(this, R.color.apple_red)
+        val redSoft = ContextCompat.getColor(this, R.color.apple_red_soft)
+        val subtleBg = ContextCompat.getColor(this, R.color.apple_surface_subtle)
+
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding((22f * d).toInt(), (14f * d).toInt(), (22f * d).toInt(), (6f * d).toInt())
+        }
+
+        val tvStatus = TextView(this).apply {
+            textSize = 13.5f
+            setTextColor(subColor)
+            setPadding(0, 0, 0, (12f * d).toInt())
+        }
+        root.addView(tvStatus)
+
+        val tvLogBox = TextView(this).apply {
+            textSize = 11.5f
+            typeface = Typeface.MONOSPACE
+            setTextColor(subColor)
+            setBackgroundResource(R.drawable.bg_apple_field)
+            setPadding((10f * d).toInt(), (8f * d).toInt(), (10f * d).toInt(), (8f * d).toInt())
+            maxLines = 6
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = (12f * d).toInt() }
+        }
+        root.addView(tvLogBox)
+
+        val actionRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = (10f * d).toInt() }
+        }
+        val btnLaunch = MaterialButton(this, null, com.google.android.material.R.attr.materialButtonStyle).apply {
+            text = "启动 T3"
+            textSize = 14.5f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+            backgroundTintList = ColorStateList.valueOf(blueColor)
+            cornerRadius = (12f * d).toInt()
+            insetTop = 0
+            insetBottom = 0
+            layoutParams = LinearLayout.LayoutParams(0, (44f * d).toInt(), 1f)
+            setOnClickListener {
+                val cur = T3TunnelService.snapshot
+                if (cur.phase == TunnelPhase.CONNECTED) {
+                    t3Dialog?.dismiss()
+                    launchT3FromMain()
+                    return@setOnClickListener
+                }
+                if (selectedMode == ConfigStore.MODE_SSH) {
+                    saveFormToStore()
+                }
+                requestNotificationPermissionIfNeeded()
+                autoLaunchT3OnConnect = true
+                T3TunnelService.startTunnel(this@MainActivity)
+            }
+        }
+        val btnStop = MaterialButton(this, null, com.google.android.material.R.attr.materialButtonStyle).apply {
+            text = "断开"
+            textSize = 14f
+            setTextColor(redColor)
+            backgroundTintList = ColorStateList.valueOf(redSoft)
+            cornerRadius = (12f * d).toInt()
+            insetTop = 0
+            insetBottom = 0
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                (44f * d).toInt()
+            ).apply { marginStart = (8f * d).toInt() }
+            setOnClickListener {
+                autoLaunchT3OnConnect = false
+                T3TunnelService.stopTunnel(this@MainActivity)
+            }
+        }
+        actionRow.addView(btnLaunch)
+        actionRow.addView(btnStop)
+        root.addView(actionRow)
+
+        val toolsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+        val btnPin = MaterialButton(this, null, com.google.android.material.R.attr.materialButtonStyle).apply {
+            text = "固定到桌面"
+            textSize = 13f
+            setTextColor(labelColor)
+            backgroundTintList = ColorStateList.valueOf(subtleBg)
+            cornerRadius = (10f * d).toInt()
+            insetTop = 0
+            insetBottom = 0
+            layoutParams = LinearLayout.LayoutParams(0, (40f * d).toInt(), 1f)
+            setOnClickListener {
+                val (_, msg) = T3LauncherActivity.requestPinDesktopShortcut(this@MainActivity)
+                Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
+            }
+        }
+        val btnCfg = MaterialButton(this, null, com.google.android.material.R.attr.materialButtonStyle).apply {
+            text = "端口与主机配置"
+            textSize = 13f
+            setTextColor(labelColor)
+            backgroundTintList = ColorStateList.valueOf(subtleBg)
+            cornerRadius = (10f * d).toInt()
+            insetTop = 0
+            insetBottom = 0
+            layoutParams = LinearLayout.LayoutParams(0, (40f * d).toInt(), 1f).apply {
+                marginStart = (8f * d).toInt()
+            }
+            setOnClickListener {
+                t3Dialog?.dismiss()
+                showT3ConfigDialog()
+            }
+        }
+        toolsRow.addView(btnPin)
+        toolsRow.addView(btnCfg)
+        root.addView(toolsRow)
+
+        t3DialogStatusView = tvStatus
+        t3DialogLogView = tvLogBox
+        t3DialogLaunchBtn = btnLaunch
+        t3DialogStopBtn = btnStop
+
+        val dlg = AlertDialog.Builder(this)
+            .setTitle("T3 Code 快捷隧道")
+            .setView(root)
+            .setNegativeButton("关闭", null)
+            .create()
+        dlg.setOnDismissListener {
+            t3Dialog = null
+            t3DialogStatusView = null
+            t3DialogLogView = null
+            t3DialogLaunchBtn = null
+            t3DialogStopBtn = null
+        }
+        t3Dialog = dlg
+        dlg.show()
+        renderT3Snapshot(T3TunnelService.snapshot)
+    }
+
+    private fun renderT3Snapshot(snap: T3TunnelSnapshot) {
+        if (!::vT3StatusDot.isInitialized) return
+        val dotColor = when (snap.phase) {
+            TunnelPhase.CONNECTED -> ContextCompat.getColor(this, R.color.apple_green)
+            TunnelPhase.CONNECTING -> ContextCompat.getColor(this, R.color.apple_blue)
+            TunnelPhase.ERROR -> ContextCompat.getColor(this, R.color.apple_red)
+            TunnelPhase.DISCONNECTED -> ContextCompat.getColor(this, R.color.apple_label_tertiary)
+        }
+        vT3StatusDot.backgroundTintList = ColorStateList.valueOf(dotColor)
+
+        val cfg = store.load()
+        val endpoint = T3TunnelService.resolveSshEndpoint(cfg)
+        val idleSummary = if (endpoint != null) {
+            "未连接 · ${cfg.t3Forwards}"
+        } else {
+            "可选 · 复用 SSH 密钥转发端口"
+        }
+        val stateText = when (snap.phase) {
+            TunnelPhase.DISCONNECTED -> idleSummary
+            TunnelPhase.CONNECTING -> snap.message.ifBlank { "正在建立 T3 隧道…" }
+            TunnelPhase.CONNECTED -> snap.message.ifBlank { "已连接" }
+            TunnelPhase.ERROR -> snap.message.ifBlank { "连接失败" }
+        }
+        tvT3State.text = stateText
+
+        tvT3RowAction.text = when (snap.phase) {
+            TunnelPhase.CONNECTED -> "已连 ›"
+            TunnelPhase.CONNECTING -> "连接中 ›"
+            TunnelPhase.ERROR -> "异常 ›"
+            TunnelPhase.DISCONNECTED -> "管理 ›"
+        }
+        tvT3RowAction.setTextColor(
+            ContextCompat.getColor(
+                this,
+                when (snap.phase) {
+                    TunnelPhase.CONNECTED -> R.color.apple_green
+                    TunnelPhase.CONNECTING -> R.color.apple_blue
+                    TunnelPhase.ERROR -> R.color.apple_red
+                    TunnelPhase.DISCONNECTED -> R.color.apple_label_secondary
+                }
+            )
+        )
+
+        // Sync open panel dialog if visible
+        t3DialogStatusView?.text = buildString {
+            append(stateText)
+            if (snap.phase == TunnelPhase.DISCONNECTED && endpoint != null) {
+                append("\nSSH 入口：${endpoint.sourceLabel}（${endpoint.user}@${endpoint.host}:${endpoint.port}）")
+            }
+        }
+        val hasLogs = snap.logs.isNotEmpty()
+        t3DialogLogView?.apply {
+            visibility = if (hasLogs) View.VISIBLE else View.GONE
+            if (hasLogs) text = snap.logs.takeLast(6).joinToString("\n")
+        }
+        when (snap.phase) {
+            TunnelPhase.CONNECTED -> {
+                t3DialogLaunchBtn?.apply { isEnabled = true; text = "打开 T3" }
+                t3DialogStopBtn?.visibility = View.VISIBLE
+                if (autoLaunchT3OnConnect) {
+                    autoLaunchT3OnConnect = false
+                    t3Dialog?.dismiss()
+                    launchT3FromMain()
+                }
+            }
+            TunnelPhase.CONNECTING -> {
+                t3DialogLaunchBtn?.apply { isEnabled = false; text = "连接中…" }
+                t3DialogStopBtn?.visibility = View.VISIBLE
+            }
+            else -> {
+                t3DialogLaunchBtn?.apply { isEnabled = true; text = "启动 T3" }
+                t3DialogStopBtn?.visibility = View.GONE
+                if (snap.phase == TunnelPhase.ERROR) {
+                    autoLaunchT3OnConnect = false
+                }
+            }
+        }
+    }
+
+    private fun showT3ConfigDialog() {
+        val cfg = store.load()
+        val d = resources.displayMetrics.density
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding((22f * d).toInt(), (14f * d).toInt(), (22f * d).toInt(), (4f * d).toInt())
+        }
+        val endpoint = T3TunnelService.resolveSshEndpoint(cfg)
+        val tvHint = TextView(this).apply {
+            text = if (endpoint != null) {
+                "当前 SSH 入口：${endpoint.sourceLabel}（${endpoint.user}@${endpoint.host}:${endpoint.port}）\n下方独立主机留空则自动复用已有配置与私钥；多台电脑可用逗号分隔多条端口规则（如 3773:13773,3774:13774）。"
+            } else {
+                "尚未检测到跳板机/目标机配置，请在下方填写或先在「远程 SSH」页保存。"
+            }
+            textSize = 12.5f
+            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.apple_label_secondary))
+            setPadding(0, 0, 0, (12f * d).toInt())
+        }
+        container.addView(tvHint)
+
+        fun addField(label: String, hint: String, initial: String, numeric: Boolean = false): EditText {
+            container.addView(TextView(this).apply {
+                text = label
+                textSize = 12.5f
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(ContextCompat.getColor(this@MainActivity, R.color.apple_label))
+                setPadding(0, (4f * d).toInt(), 0, (4f * d).toInt())
+            })
+            val et = EditText(this).apply {
+                this.hint = hint
+                setText(initial)
+                isSingleLine = true
+                if (numeric) {
+                    inputType = android.text.InputType.TYPE_CLASS_NUMBER
+                }
+            }
+            container.addView(et)
+            return et
+        }
+
+        val etForwards = addField(
+            "端口转发规则（本地端口:远端端口，多台用逗号分隔）",
+            "3773:3773 或 3773:13773,3774:13774",
+            cfg.t3Forwards
+        )
+        val etHost = addField(
+            "独立 SSH 主机（可选，留空复用跳板机）",
+            "<JUMP_HOST>",
+            cfg.t3SshHost
+        )
+        val etPort = addField(
+            "独立 SSH 端口（可选，留空默认 22）",
+            "22",
+            if (cfg.t3SshPort > 0) cfg.t3SshPort.toString() else "",
+            numeric = true
+        )
+        val etUser = addField(
+            "独立 SSH 用户名（可选，留空复用跳板机）",
+            "<JUMP_USER>",
+            cfg.t3SshUser
+        )
+
+        AlertDialog.Builder(this)
+            .setTitle("T3 Code 隧道配置")
+            .setView(container)
+            .setPositiveButton("保存") { _, _ ->
+                val rawFw = etForwards.text.toString().trim().ifEmpty { ConfigStore.DEFAULT_T3_FORWARDS }
+                try {
+                    val parsed = T3TunnelService.parsePortForwards(rawFw)
+                    val normFw = T3TunnelService.formatForwardsText(parsed)
+                    val portVal = etPort.text.toString().trim().toIntOrNull()?.coerceIn(1, 65535) ?: 0
+                    store.saveT3Prefs(
+                        forwards = normFw,
+                        sshHost = etHost.text.toString().trim(),
+                        sshPort = portVal,
+                        sshUser = etUser.text.toString().trim()
+                    )
+                    renderT3Snapshot(T3TunnelService.snapshot)
+                    val tip = if (T3TunnelService.snapshot.phase == TunnelPhase.CONNECTED) {
+                        "已保存，断开后重新启动 T3 生效"
+                    } else {
+                        "T3 隧道配置已保存"
+                    }
+                    Toast.makeText(this, tip, Toast.LENGTH_SHORT).show()
+                } catch (e: Throwable) {
+                    Toast.makeText(this, e.message ?: "配置无效", Toast.LENGTH_LONG).show()
+                }
+            }
+            .setNegativeButton("取消", null)
+            .show()
     }
 
     private fun copyToClipboard(label: String, text: String) {
