@@ -1095,16 +1095,19 @@ class MainActivity : AppCompatActivity() {
 
     private fun checkAndPromptLocalEngineUpdate() {
         val port = etLocalPort.text.toString().toIntOrNull()?.coerceIn(1, 65535) ?: ConfigStore.DEFAULT_LOCAL_PORT
+        val workspaceDir = etLocalWorkspace.text.toString().trim().ifEmpty { ConfigStore.DEFAULT_LOCAL_WORKSPACE }
         checkingLocalUpdate = true
         tvLocalUpdateAction.text = "检查中…"
         Thread {
             try {
+                SshTunnelService.ensureLocalGatewaySynced(this, port, workspaceDir)
                 val res = SshTunnelService.postLocalGatewayApi(port, "upgrade-sync", "{}", 25_000)
                 runOnUiThread {
                     checkingLocalUpdate = false
                     tvLocalUpdateAction.text = "检查"
-                    if (!res.optBoolean("ok", false)) {
-                        Toast.makeText(this, res.optString("error", "检查失败"), Toast.LENGTH_LONG).show()
+                    if (!res.optBoolean("ok", false) || res.optString("status") == "error") {
+                        val err = res.optString("lastError").ifBlank { res.optString("error", "检查失败") }
+                        Toast.makeText(this, err, Toast.LENGTH_LONG).show()
                         return@runOnUiThread
                     }
                     val hasUpdate = res.optBoolean("hasAnyUpdate", false)
@@ -1125,7 +1128,7 @@ class MainActivity : AppCompatActivity() {
                         AlertDialog.Builder(this)
                             .setTitle("发现本机内核 / 哈基米更新")
                             .setMessage("$detail\n\n将自动拉取最新版官方 Linux ARM64 引擎与哈基米主仓、完成地区解锁并重启本机引擎。")
-                            .setPositiveButton("立即更新") { _, _ -> runLocalEngineUpgrade(port) }
+                            .setPositiveButton("立即更新") { _, _ -> runLocalEngineUpgrade(port, workspaceDir) }
                             .setNegativeButton("稍后", null)
                             .show()
                     }
@@ -1155,13 +1158,14 @@ class MainActivity : AppCompatActivity() {
         }.start()
     }
 
-    private fun runLocalEngineUpgrade(port: Int) {
+    private fun runLocalEngineUpgrade(port: Int, workspaceDir: String = ConfigStore.DEFAULT_LOCAL_WORKSPACE) {
         checkingLocalUpdate = true
         tvLocalUpdateAction.text = "更新中…"
         Toast.makeText(this, "正在更新本机官方引擎与哈基米，请保持联网…", Toast.LENGTH_LONG).show()
         Thread {
             try {
-                val res = SshTunnelService.postLocalGatewayApi(port, "upgrade-install", "{}", 300_000)
+                SshTunnelService.ensureLocalGatewaySynced(this, port, workspaceDir)
+                val res = SshTunnelService.postLocalGatewayApi(port, "upgrade-install", "{}", 420_000)
                 runOnUiThread {
                     checkingLocalUpdate = false
                     tvLocalUpdateAction.text = "检查"
@@ -1171,14 +1175,26 @@ class MainActivity : AppCompatActivity() {
                         val sha = inst?.optString("hakimiCommitShort", "") ?: ""
                         Toast.makeText(this, "更新完成：官方 v$v + 哈基米 $sha", Toast.LENGTH_LONG).show()
                     } else {
-                        Toast.makeText(this, "更新失败：${res.optString("error", "未知错误")}", Toast.LENGTH_LONG).show()
+                        val err = res.optString("error").ifBlank { res.optString("lastError", "未知错误") }
+                        AlertDialog.Builder(this)
+                            .setTitle("本机引擎更新失败")
+                            .setMessage(err)
+                            .setPositiveButton("重试") { _, _ -> runLocalEngineUpgrade(port, workspaceDir) }
+                            .setNegativeButton("关闭", null)
+                            .show()
                     }
                 }
             } catch (e: Throwable) {
                 runOnUiThread {
                     checkingLocalUpdate = false
                     tvLocalUpdateAction.text = "检查"
-                    Toast.makeText(this, "更新出错：${e.message}", Toast.LENGTH_LONG).show()
+                    val err = e.message ?: e.javaClass.simpleName
+                    AlertDialog.Builder(this)
+                        .setTitle("本机引擎更新出错")
+                        .setMessage(err)
+                        .setPositiveButton("重试") { _, _ -> runLocalEngineUpgrade(port, workspaceDir) }
+                        .setNegativeButton("关闭", null)
+                        .show()
                 }
             }
         }.start()

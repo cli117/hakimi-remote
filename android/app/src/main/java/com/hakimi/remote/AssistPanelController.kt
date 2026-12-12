@@ -290,6 +290,7 @@ class AssistPanelController(
     fun onConfigurationChanged() {
         if (!destroyed.get() && !dismissing.get()) {
             configureCompactFloatingWindow(startHiddenForEntry = false)
+            renderToggleIcons()
         }
     }
 
@@ -922,6 +923,10 @@ class AssistPanelController(
 
         btnAssistMic.imageTintList = ColorStateList.valueOf(
             if (isRecording) Color.WHITE else ContextCompat.getColor(uiContext, R.color.glass_mic_idle_icon)
+        )
+
+        btnAssistClose.imageTintList = ColorStateList.valueOf(
+            ContextCompat.getColor(uiContext, R.color.glass_close_icon)
         )
     }
 

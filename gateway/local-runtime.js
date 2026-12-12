@@ -211,51 +211,94 @@ function httpsGetBuffer(url, opts = {}) {
 function httpsDownloadToFile(url, destPath, opts = {}) {
   const maxRedirects = opts.maxRedirects ?? 6;
   const timeoutMs = opts.timeoutMs ?? 300000;
-  return new Promise((resolve, reject) => {
-    function step(curUrl, depth) {
-      if (!isAllowedHttpsUrl(curUrl)) {
-        return reject(new Error(`Disallowed download URL: ${curUrl}`));
+  const maxAttempts = opts.retries ?? 2;
+
+  function once() {
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      function fail(err) {
+        if (settled) return;
+        settled = true;
+        try { fs.rmSync(destPath, { force: true }); } catch {}
+        reject(err);
       }
-      const req = https.get(
-        curUrl,
-        {
-          headers: {
-            'User-Agent': 'HakimiLocalRuntime/1.0',
-            ...(opts.headers || {}),
-          },
-          timeout: timeoutMs,
-        },
-        (res) => {
-          const code = res.statusCode || 0;
-          if (code >= 300 && code < 400 && res.headers.location) {
-            res.resume();
-            if (depth >= maxRedirects) return reject(new Error('Too many redirects'));
-            const next = new URL(res.headers.location, curUrl).toString();
-            return step(next, depth + 1);
-          }
-          if (code !== 200) {
-            res.resume();
-            return reject(new Error(`HTTP ${code} downloading ${curUrl}`));
-          }
-          fs.mkdirSync(path.dirname(destPath), { recursive: true });
-          const out = fs.createWriteStream(destPath, { mode: 0o700 });
-          let bytes = 0;
-          res.on('data', (c) => {
-            bytes += c.length;
-          });
-          res.pipe(out);
-          out.on('finish', () => {
-            out.close(() => resolve({ bytes }));
-          });
-          out.on('error', reject);
-          res.on('error', reject);
+      function ok(val) {
+        if (settled) return;
+        settled = true;
+        resolve(val);
+      }
+      function step(curUrl, depth) {
+        if (!isAllowedHttpsUrl(curUrl)) {
+          return fail(new Error(`Disallowed download URL: ${curUrl}`));
         }
-      );
-      req.on('timeout', () => req.destroy(new Error(`Timeout downloading ${curUrl}`)));
-      req.on('error', reject);
+        const req = https.get(
+          curUrl,
+          {
+            headers: {
+              'User-Agent': 'HakimiLocalRuntime/1.0',
+              ...(opts.headers || {}),
+            },
+            timeout: timeoutMs,
+          },
+          (res) => {
+            const code = res.statusCode || 0;
+            if (code >= 300 && code < 400 && res.headers.location) {
+              res.resume();
+              if (depth >= maxRedirects) return fail(new Error('Too many redirects'));
+              const next = new URL(res.headers.location, curUrl).toString();
+              return step(next, depth + 1);
+            }
+            if (code !== 200) {
+              res.resume();
+              return fail(new Error(`HTTP ${code} downloading ${curUrl}`));
+            }
+            const expectedBytes = Number(res.headers['content-length'] || 0);
+            fs.mkdirSync(path.dirname(destPath), { recursive: true });
+            const out = fs.createWriteStream(destPath, { mode: 0o700 });
+            let bytes = 0;
+            res.on('data', (c) => {
+              bytes += c.length;
+            });
+            res.on('aborted', () => {
+              out.destroy();
+              fail(new Error(`Download aborted for ${curUrl} (${bytes} bytes received)`));
+            });
+            res.pipe(out);
+            out.on('finish', () => {
+              out.close((closeErr) => {
+                if (closeErr) return fail(closeErr);
+                if (Number.isFinite(expectedBytes) && expectedBytes > 0 && bytes !== expectedBytes) {
+                  return fail(new Error(`Download truncated for ${curUrl}: got ${bytes} of ${expectedBytes} bytes`));
+                }
+                ok({ bytes });
+              });
+            });
+            out.on('error', fail);
+            res.on('error', fail);
+          }
+        );
+        req.on('timeout', () => req.destroy(new Error(`Timeout downloading ${curUrl}`)));
+        req.on('error', fail);
+      }
+      step(url, 0);
+    });
+  }
+
+  return (async () => {
+    let lastErr;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        return await once();
+      } catch (err) {
+        lastErr = err;
+        const msg = String(err?.message || '');
+        const retryable = /ECONNRESET|ETIMEDOUT|EAI_AGAIN|socket hang up|Timeout|aborted|truncated/i.test(msg);
+        if (!retryable || attempt >= maxAttempts) throw err;
+        await new Promise((r) => setTimeout(r, 800 * attempt));
+      }
     }
-    step(url, 0);
-  });
+    throw lastErr;
+  })();
 }
 
 async function fetchLatestOfficialRelease(arch = detectLinuxArch()) {
@@ -296,47 +339,97 @@ function patchElfBinaryWithCore(binPath, regionCorePath) {
     throw new Error(`Missing region-unlock-core.py at ${regionCorePath}`);
   }
   const pyCode = [
-    'import importlib.util, os, sys',
+    'import os, struct, sys',
     'core_path, bin_path = sys.argv[1], sys.argv[2]',
-    'spec = importlib.util.spec_from_file_location("region_unlock_core", core_path)',
-    'mod = importlib.util.module_from_spec(spec)',
-    'spec.loader.exec_module(mod)',
-    'data = open(bin_path, "rb").read()',
+    'ns = {"__builtins__": __builtins__, "os": os, "struct": struct, "sys": sys}',
+    'with open(core_path, "r", encoding="utf-8") as f:',
+    '    exec(compile(f.read(), core_path, "exec"), ns)',
+    '',
+    'def analyze(buf):',
+    '    container = ns["parse_elf64_container"](buf)',
+    '    arch = container["arch"]',
+    '    region_funcs = ns["REGION_FUNCS"]',
+    '    funcs, _tva, _toff, _src, _nfunc = ns["find_go_region_funcs"](buf, container, region_funcs)',
+    '    present = [(t, funcs[t]) for t in region_funcs if t in funcs]',
+    '    if not present:',
+    '        return {"ok": False, "status": "symbol_missing", "error": "REGION_FUNCS not found in pclntab"}',
+    '    evaluated = []',
+    '    for t, fn in present:',
+    '        fn_s = max(container["text_off"], fn["fn_start"])',
+    '        fn_e = min(len(buf), fn["fn_end"])',
+    '        if fn_e <= fn_s + 24:',
+    '            reg = {"ok": False, "status": "function_too_small", "error": "function body too small"}',
+    '        else:',
+    '            reg = (',
+    '                ns["analyze_region_a64"](buf, fn_s, fn_e, t)',
+    '                if arch == "arm64"',
+    '                else ns["analyze_region_x64"](buf, fn_s, fn_e, t)',
+    '            )',
+    '        evaluated.append((t, fn, reg))',
+    '    _sym, fn, reg = ns["select_region_candidate"](evaluated)',
+    '    return {"arch": arch, "fn_name": fn["name"], **reg}',
+    '',
+    'with open(bin_path, "rb") as f:',
+    '    data = bytearray(f.read())',
     'if not data.startswith(b"\\x7fELF"):',
     '    raise SystemExit("Not a valid ELF64 binary")',
-    'res = mod.analyze_elf64_region(data)',
+    '',
+    'res = analyze(data)',
     'status = res.get("status")',
-    'if status == "patched":',
+    'if res.get("ok") and status == "patched":',
     '    print("ALREADY_PATCHED")',
-    'elif status == "patchable":',
-    '    off = int(res["patch_file_offset"])',
-    '    orig = bytes(res["orig_bytes"])',
-    '    patch = bytes(res["patch_bytes"])',
-    '    buf = bytearray(data)',
-    '    if bytes(buf[off:off+len(orig)]) != orig:',
+    'elif res.get("ok") and status == "unpatched":',
+    '    off = int(res["branch_offset"])',
+    '    orig = bytes(res["current_bytes"])',
+    '    patch = bytes(res["patched_bytes"])',
+    '    if off < 0 or off + len(patch) > len(data):',
+    '        raise SystemExit(f"Patch offset out of range: {off}")',
+    '    if bytes(data[off:off + len(orig)]) != orig:',
     '        raise SystemExit("Original bytes mismatch before patch")',
-    '    buf[off:off+len(patch)] = patch',
+    '    data[off:off + len(patch)] = patch',
     '    tmp = bin_path + ".patched.tmp"',
-    '    with open(tmp, "wb") as f:',
-    '        f.write(buf)',
-    '    os.chmod(tmp, 0o700)',
-    '    os.replace(tmp, bin_path)',
-    '    verify = mod.analyze_elf64_region(open(bin_path, "rb").read())',
-    '    if verify.get("status") != "patched":',
+    '    try:',
+    '        with open(tmp, "wb") as f:',
+    '            f.write(data)',
+    '        os.chmod(tmp, 0o700)',
+    '        os.replace(tmp, bin_path)',
+    '    except Exception:',
+    '        try:',
+    '            if os.path.exists(tmp):',
+    '                os.unlink(tmp)',
+    '        except OSError:',
+    '            pass',
+    '        raise',
+    '    with open(bin_path, "rb") as f:',
+    '        verify = analyze(bytearray(f.read()))',
+    '    if not verify.get("ok") or verify.get("status") != "patched" or int(verify.get("branch_offset", -1)) != off:',
     '        raise SystemExit(f"Post-patch verification failed: {verify}")',
     '    print(f"PATCHED @{hex(off)}")',
     'else:',
-    '    raise SystemExit(f"Unsupported binary status: {res}")',
+    '    raise SystemExit(f"Unsupported binary status ({status}): {res.get(\'error\') or res}")',
   ].join('\n');
 
   const pythonBin = process.env.PREFIX && fs.existsSync(path.join(process.env.PREFIX, 'bin', 'python3'))
     ? path.join(process.env.PREFIX, 'bin', 'python3')
     : 'python3';
-  const out = execFileSync(pythonBin, ['-c', pyCode, regionCorePath, binPath], {
-    encoding: 'utf8',
-    timeout: 60000,
-  }).trim();
-  return out;
+  try {
+    const out = execFileSync(pythonBin, ['-', regionCorePath, binPath], {
+      input: pyCode,
+      encoding: 'utf8',
+      stdio: ['pipe', 'pipe', 'pipe'],
+      timeout: 120000,
+    }).trim();
+    return out;
+  } catch (err) {
+    const stderrLines = String(err?.stderr || '')
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const detail = stderrLines.length
+      ? stderrLines.slice(-3).join(' | ')
+      : String(err?.message || err);
+    throw new Error(`地区解锁补丁失败：${detail}`);
+  }
 }
 
 function getRuntimePaths(runtimeDir = DEFAULT_RUNTIME_DIR) {
@@ -863,6 +956,11 @@ async function checkUpdates(paths, options = {}) {
   };
 }
 
+function extractGatewayVersion(sourceText) {
+  const m = String(sourceText || '').match(/const\s+GATEWAY_VERSION\s*=\s*['"]([^'"]+)['"]/);
+  return m ? m[1].trim() : '';
+}
+
 async function syncLocalGatewayFromGitHub(paths, remoteRepo = 'cli117/hakimi-remote') {
   const cleanRepo = String(remoteRepo || 'cli117/hakimi-remote').trim();
   if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(cleanRepo)) return { updated: false };
@@ -873,10 +971,17 @@ async function syncLocalGatewayFromGitHub(paths, remoteRepo = 'cli117/hakimi-rem
     if (!buf || buf.length < 4096 || !buf.toString('utf8', 0, 200).includes('Hakimi')) {
       return { updated: false };
     }
+    const remoteVer = extractGatewayVersion(buf.toString('utf8', 0, 4096));
+    if (fs.existsSync(paths.gatewayScript)) {
+      const localVer = extractGatewayVersion(fs.readFileSync(paths.gatewayScript, 'utf8').slice(0, 4096));
+      if (localVer && (!remoteVer || compareSemver(remoteVer, localVer) <= 0)) {
+        return { updated: false, skippedDowngrade: true, localVer, remoteVer };
+      }
+    }
     fs.writeFileSync(tmpFile, buf, { mode: 0o700 });
     execFileSync(process.execPath, ['--check', tmpFile], { timeout: 10000 });
     fs.renameSync(tmpFile, paths.gatewayScript);
-    return { updated: true, bytes: buf.length };
+    return { updated: true, bytes: buf.length, remoteVer };
   } catch {
     try { fs.rmSync(tmpFile, { force: true }); } catch {}
     return { updated: false };
@@ -1005,6 +1110,7 @@ module.exports = {
   isAllowedHttpsUrl,
   isAllowedOpenSignInUrl,
   compareSemver,
+  extractGatewayVersion,
   getRuntimePaths,
   findManagedLocalLsPids,
   findLiveLocalLs,

@@ -22,7 +22,7 @@ const net = require('net');
 const crypto = require('crypto');
 const { execFileSync, spawn } = require('child_process');
 
-const GATEWAY_VERSION = '1.4.2';
+const GATEWAY_VERSION = '1.4.3';
 const DEFAULT_GATEWAY_PORT = 18080;
 const DEFAULT_HAKIMI_ASAR = '/Applications/哈基米.app/Contents/Resources/app.asar';
 const HUB_CACHE_TTL_MS = 5000;
@@ -1214,6 +1214,9 @@ function createCompanionGatewayServer(options = {}) {
     if (typeof openUrlPollTimer.unref === 'function') openUrlPollTimer.unref();
   }
 
+  let cachedLocalRuntimeStatSig = '';
+  let cachedLocalRuntimeHash = '';
+
   function resolveLocalRuntimeScriptPath() {
     const candidates = [
       path.join(localRuntimeDir, 'local-runtime.js'),
@@ -1225,9 +1228,41 @@ function createCompanionGatewayServer(options = {}) {
     return null;
   }
 
+  function getLocalRuntimeHash() {
+    if (!isLocal) return '';
+    const scriptPath = resolveLocalRuntimeScriptPath();
+    if (!scriptPath) return '';
+    try {
+      const st = fs.statSync(scriptPath);
+      const sig = `${scriptPath}|${st.size}|${Math.trunc(st.mtimeMs)}`;
+      if (sig === cachedLocalRuntimeStatSig && cachedLocalRuntimeHash) {
+        return cachedLocalRuntimeHash;
+      }
+      const hash = crypto.createHash('sha256').update(fs.readFileSync(scriptPath)).digest('hex');
+      cachedLocalRuntimeStatSig = sig;
+      cachedLocalRuntimeHash = hash;
+      return hash;
+    } catch {
+      return '';
+    }
+  }
+
+  let loadedLocalRuntimeSig = '';
+
   function loadLocalRuntimeModule() {
     const scriptPath = resolveLocalRuntimeScriptPath();
-    return scriptPath ? require(scriptPath) : null;
+    if (!scriptPath) return null;
+    try {
+      const st = fs.statSync(scriptPath);
+      const sig = `${scriptPath}|${st.size}|${Math.trunc(st.mtimeMs)}`;
+      if (loadedLocalRuntimeSig && loadedLocalRuntimeSig !== sig) {
+        try {
+          delete require.cache[require.resolve(scriptPath)];
+        } catch {}
+      }
+      loadedLocalRuntimeSig = sig;
+    } catch {}
+    return require(scriptPath);
   }
 
   function resolveLocalShell() {
@@ -1569,6 +1604,121 @@ function createCompanionGatewayServer(options = {}) {
         return sendJson(res, 200, { ok: true });
       }
 
+      // Local engine upgrade endpoints must stay reachable even if hakimi-dist is missing or corrupted
+      if (isLocal && apiName === 'upgrade-status') {
+        const lr = loadLocalRuntimeModule();
+        if (!lr) return sendJson(res, 200, { ok: true, supported: false, status: 'unsupported' });
+        const st = await lr.getFullLocalStatus(lr.getRuntimePaths(localRuntimeDir));
+        const installed = {
+          antigravityVersion: st.installedLsVersion || '?',
+          hakimiCommit: st.installedHakimiSha || '',
+          hakimiCommitShort: (st.installedHakimiSha || '').slice(0, 7) || 'local',
+        };
+        return sendJson(res, 200, {
+          ...upgradeState,
+          ok: true,
+          supported: true,
+          installed,
+          installedLsVersion: st.installedLsVersion,
+          installedHakimiSha: st.installedHakimiSha,
+          installedHakimiRepo: st.installedHakimiRepo,
+          updatedAt: st.updatedAt,
+        });
+      }
+      if (isLocal && apiName === 'upgrade-sync') {
+        const lr = loadLocalRuntimeModule();
+        if (!lr) return sendJson(res, 500, { ok: false, error: 'local-runtime.js unavailable' });
+        upgradeState = { ...upgradeState, ok: true, supported: true, status: 'checking', busy: true, lastError: null };
+        broadcastSse('upgrade-status', upgradeState);
+        try {
+          const resCheck = await lr.checkUpdates(lr.getRuntimePaths(localRuntimeDir));
+          const installed = {
+            antigravityVersion: resCheck.official.installedVersion || '?',
+            hakimiCommit: resCheck.hakimi.installedSha || '',
+            hakimiCommitShort: (resCheck.hakimi.installedSha || '').slice(0, 7) || 'local',
+          };
+          const staged = resCheck.hasAnyUpdate
+            ? {
+                targetAntigravityVersion: resCheck.official.latestVersion,
+                targetHakimiCommit: resCheck.hakimi.latestSha,
+                targetHakimiCommitShort: (resCheck.hakimi.latestSha || '').slice(0, 7) || 'latest',
+                antigravityChanged: Boolean(resCheck.official.hasUpdate),
+                hakimiChanged: Boolean(resCheck.hakimi.hasUpdate),
+              }
+            : null;
+          upgradeState = {
+            ok: true,
+            supported: true,
+            status: resCheck.hasAnyUpdate ? 'ready' : 'idle',
+            busy: false,
+            installed,
+            staged,
+            official: resCheck.official,
+            hakimi: resCheck.hakimi,
+            hasAnyUpdate: resCheck.hasAnyUpdate,
+            lastCheckedAt: new Date().toISOString(),
+            lastError: null,
+          };
+          broadcastSse('upgrade-status', upgradeState);
+          return sendJson(res, 200, upgradeState);
+        } catch (err) {
+          upgradeState = {
+            ...upgradeState,
+            ok: true,
+            supported: true,
+            status: 'error',
+            busy: false,
+            lastError: err?.message || String(err),
+            lastCheckedAt: new Date().toISOString(),
+          };
+          broadcastSse('upgrade-status', upgradeState);
+          return sendJson(res, 200, upgradeState);
+        }
+      }
+      if (isLocal && apiName === 'upgrade-install') {
+        const lr = loadLocalRuntimeModule();
+        if (!lr) return sendJson(res, 500, { ok: false, error: 'local-runtime.js unavailable' });
+        upgradeState = { ...upgradeState, ok: true, supported: true, status: 'staging', busy: true, lastError: null };
+        broadcastSse('upgrade-status', upgradeState);
+        try {
+          const upd = await lr.runUpdateFlow(lr.getRuntimePaths(localRuntimeDir), { restart: false });
+          resourceLoader.invalidate();
+          await restartLocalLsNow();
+          const installed = {
+            antigravityVersion: upd.meta.lsVersion,
+            hakimiCommit: upd.meta.hakimiSha,
+            hakimiCommitShort: (upd.meta.hakimiSha || '').slice(0, 7),
+          };
+          upgradeState = {
+            ok: true,
+            supported: true,
+            status: 'idle',
+            busy: false,
+            installed,
+            staged: null,
+            official: { installedVersion: upd.meta.lsVersion, latestVersion: upd.meta.lsVersion, hasUpdate: false },
+            hakimi: { installedSha: upd.meta.hakimiSha, latestSha: upd.meta.hakimiSha, hasUpdate: false },
+            hasAnyUpdate: false,
+            lastCheckedAt: new Date().toISOString(),
+            lastError: null,
+          };
+          broadcastSse('upgrade-status', upgradeState);
+          broadcastSse('local-reload', { reason: 'upgraded', meta: upd.meta });
+          return sendJson(res, 200, upgradeState);
+        } catch (err) {
+          upgradeState = {
+            ...upgradeState,
+            ok: true,
+            supported: true,
+            status: 'error',
+            busy: false,
+            lastError: err?.message || String(err),
+          };
+          broadcastSse('upgrade-status', upgradeState);
+          return sendJson(res, 500, { ok: false, error: err?.message || String(err) });
+        }
+      }
+
       const bundle = resourceLoader.ensureLoaded();
       if (apiName === 'token-history') {
         const hub = await getActiveHub(false);
@@ -1833,120 +1983,6 @@ function createCompanionGatewayServer(options = {}) {
         return sendJson(res, 200, { ok: true, status: await buildAccountsStatusSnapshot() });
       }
 
-      if (isLocal && apiName === 'upgrade-status') {
-        const lr = loadLocalRuntimeModule();
-        if (!lr) return sendJson(res, 200, { ok: true, supported: false, status: 'unsupported' });
-        const st = await lr.getFullLocalStatus(lr.getRuntimePaths(localRuntimeDir));
-        const installed = {
-          antigravityVersion: st.installedLsVersion || '?',
-          hakimiCommit: st.installedHakimiSha || '',
-          hakimiCommitShort: (st.installedHakimiSha || '').slice(0, 7) || 'local',
-        };
-        return sendJson(res, 200, {
-          ...upgradeState,
-          ok: true,
-          supported: true,
-          installed,
-          installedLsVersion: st.installedLsVersion,
-          installedHakimiSha: st.installedHakimiSha,
-          installedHakimiRepo: st.installedHakimiRepo,
-          updatedAt: st.updatedAt,
-        });
-      }
-      if (isLocal && apiName === 'upgrade-sync') {
-        const lr = loadLocalRuntimeModule();
-        if (!lr) return sendJson(res, 500, { ok: false, error: 'local-runtime.js unavailable' });
-        upgradeState = { ...upgradeState, ok: true, supported: true, status: 'checking', busy: true, lastError: null };
-        broadcastSse('upgrade-status', upgradeState);
-        try {
-          const resCheck = await lr.checkUpdates(lr.getRuntimePaths(localRuntimeDir));
-          const installed = {
-            antigravityVersion: resCheck.official.installedVersion || '?',
-            hakimiCommit: resCheck.hakimi.installedSha || '',
-            hakimiCommitShort: (resCheck.hakimi.installedSha || '').slice(0, 7) || 'local',
-          };
-          const staged = resCheck.hasAnyUpdate
-            ? {
-                targetAntigravityVersion: resCheck.official.latestVersion,
-                targetHakimiCommit: resCheck.hakimi.latestSha,
-                targetHakimiCommitShort: (resCheck.hakimi.latestSha || '').slice(0, 7) || 'latest',
-                antigravityChanged: Boolean(resCheck.official.hasUpdate),
-                hakimiChanged: Boolean(resCheck.hakimi.hasUpdate),
-              }
-            : null;
-          upgradeState = {
-            ok: true,
-            supported: true,
-            status: resCheck.hasAnyUpdate ? 'ready' : 'idle',
-            busy: false,
-            installed,
-            staged,
-            official: resCheck.official,
-            hakimi: resCheck.hakimi,
-            hasAnyUpdate: resCheck.hasAnyUpdate,
-            lastCheckedAt: new Date().toISOString(),
-            lastError: null,
-          };
-          broadcastSse('upgrade-status', upgradeState);
-          return sendJson(res, 200, upgradeState);
-        } catch (err) {
-          upgradeState = {
-            ...upgradeState,
-            ok: true,
-            supported: true,
-            status: 'error',
-            busy: false,
-            lastError: err?.message || String(err),
-            lastCheckedAt: new Date().toISOString(),
-          };
-          broadcastSse('upgrade-status', upgradeState);
-          return sendJson(res, 200, upgradeState);
-        }
-      }
-      if (isLocal && apiName === 'upgrade-install') {
-        const lr = loadLocalRuntimeModule();
-        if (!lr) return sendJson(res, 500, { ok: false, error: 'local-runtime.js unavailable' });
-        upgradeState = { ...upgradeState, ok: true, supported: true, status: 'staging', busy: true, lastError: null };
-        broadcastSse('upgrade-status', upgradeState);
-        try {
-          const upd = await lr.runUpdateFlow(lr.getRuntimePaths(localRuntimeDir), { restart: false });
-          resourceLoader.invalidate();
-          await restartLocalLsNow();
-          const installed = {
-            antigravityVersion: upd.meta.lsVersion,
-            hakimiCommit: upd.meta.hakimiSha,
-            hakimiCommitShort: (upd.meta.hakimiSha || '').slice(0, 7),
-          };
-          upgradeState = {
-            ok: true,
-            supported: true,
-            status: 'idle',
-            busy: false,
-            installed,
-            staged: null,
-            official: { installedVersion: upd.meta.lsVersion, latestVersion: upd.meta.lsVersion, hasUpdate: false },
-            hakimi: { installedSha: upd.meta.hakimiSha, latestSha: upd.meta.hakimiSha, hasUpdate: false },
-            hasAnyUpdate: false,
-            lastCheckedAt: new Date().toISOString(),
-            lastError: null,
-          };
-          broadcastSse('upgrade-status', upgradeState);
-          broadcastSse('local-reload', { reason: 'upgraded', meta: upd.meta });
-          return sendJson(res, 200, upgradeState);
-        } catch (err) {
-          upgradeState = {
-            ...upgradeState,
-            ok: true,
-            supported: true,
-            status: 'error',
-            busy: false,
-            lastError: err?.message || String(err),
-          };
-          broadcastSse('upgrade-status', upgradeState);
-          return sendJson(res, 500, { ok: false, error: err?.message || String(err) });
-        }
-      }
-
       return sendJson(res, 404, { ok: false, error: `Unknown API: ${apiName}` });
     } catch (e) {
       return sendJson(res, 500, { ok: false, error: e?.message || String(e) });
@@ -1976,6 +2012,7 @@ function createCompanionGatewayServer(options = {}) {
         mode,
         gatewayVersion: GATEWAY_VERSION,
         gatewayHash,
+        localRuntimeHash: isLocal ? getLocalRuntimeHash() : undefined,
         hostname: hostLabel,
         hubAlive: Boolean(hub),
         hubPid: hub ? hub.pid : null,

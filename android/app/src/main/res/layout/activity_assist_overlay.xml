@@ -44,7 +44,7 @@
                 android:padding="5dp"
                 android:scaleType="centerInside"
                 android:src="@drawable/ic_speaker_sf"
-                app:tint="@color/apple_blue" />
+                android:tint="@color/apple_blue" />
 
             <TextView
                 android:id="@+id/btnAssistStop"
@@ -265,13 +265,14 @@
         <!-- Always-Available Instant Cancel / Close Button -->
         <ImageButton
             android:id="@+id/btnAssistClose"
-            android:layout_width="28dp"
-            android:layout_height="28dp"
-            android:background="?attr/selectableItemBackgroundBorderless"
+            android:layout_width="30dp"
+            android:layout_height="30dp"
+            android:background="@drawable/bg_apple_close_circle"
             android:contentDescription="取消并关闭"
-            android:padding="5dp"
+            android:foreground="?attr/selectableItemBackgroundBorderless"
+            android:padding="7dp"
             android:scaleType="centerInside"
             android:src="@drawable/ic_close_sf"
-            app:tint="@color/apple_label_secondary" />
+            android:tint="@color/glass_close_icon" />
     </LinearLayout>
 </LinearLayout>

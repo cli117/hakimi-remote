@@ -36,5 +36,8 @@
     <color name="glass_inset_fill">#18FFFFFF</color>
     <color name="glass_mic_idle_fill">#22FFFFFF</color>
     <color name="glass_mic_idle_icon">#FFFFFF</color>
+    <color name="glass_close_fill">#28FFFFFF</color>
+    <color name="glass_close_rim">#44FFFFFF</color>
+    <color name="glass_close_icon">#F2F2F7</color>
     <color name="glass_divider">#24FFFFFF</color>
 </resources>

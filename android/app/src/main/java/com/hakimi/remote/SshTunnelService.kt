@@ -144,6 +144,202 @@ class SshTunnelService : Service() {
             }
         }
 
+        internal fun needsLocalGatewaySync(
+            health: JSONObject?,
+            expectedGatewayHash: String,
+            expectedRuntimeHash: String
+        ): Boolean {
+            if (expectedGatewayHash.isEmpty()) return false
+            if (health == null) return true
+            val gwHash = health.optString("gatewayHash", "")
+            if (gwHash.isBlank() || gwHash != expectedGatewayHash) return true
+            if (expectedRuntimeHash.isNotEmpty()) {
+                val lrHash = health.optString("localRuntimeHash", "")
+                if (lrHash.isBlank() || lrHash != expectedRuntimeHash) return true
+            }
+            return false
+        }
+
+        fun probeGatewayHealth(localPort: Int): JSONObject? {
+            return try {
+                val conn = (URL("http://127.0.0.1:$localPort/__hakimi__/health").openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = 2500
+                    readTimeout = 2500
+                    useCaches = false
+                }
+                try {
+                    if (conn.responseCode != 200) return null
+                    val body = BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { it.readText() }
+                    val json = JSONObject(body)
+                    if (json.optBoolean("ok", false)) json else null
+                } finally {
+                    conn.disconnect()
+                }
+            } catch (_: Throwable) {
+                null
+            }
+        }
+
+        fun loadBundledGateway(context: Context): Pair<ByteArray, String>? {
+            return try {
+                val bytes = context.assets.open("gateway.js").use { it.readBytes() }
+                val hash = context.assets.open("gateway.sha256").bufferedReader(Charsets.UTF_8).use { it.readText().trim() }
+                if (bytes.isEmpty()) null else Pair(bytes, hash)
+            } catch (_: Throwable) {
+                null
+            }
+        }
+
+        fun loadBundledLocalRuntime(context: Context): Pair<ByteArray, String>? {
+            return try {
+                val bytes = context.assets.open("local-runtime.js").use { it.readBytes() }
+                val hash = context.assets.open("local-runtime.sha256").bufferedReader(Charsets.UTF_8).use { it.readText().trim() }
+                if (bytes.isEmpty()) null else Pair(bytes, hash)
+            } catch (_: Throwable) {
+                null
+            }
+        }
+
+        fun syncBundledLocalGatewayAndStart(
+            context: Context,
+            port: Int,
+            workspaceDir: String,
+            gatewayBytes: ByteArray,
+            localRuntimeBytes: ByteArray? = null,
+            onLog: ((String) -> Unit)? = null
+        ): Boolean {
+            if (!isTermuxInstalled(context) || !hasTermuxRunCommandPermission(context)) return false
+            val tokenBytes = ByteArray(16)
+            SecureRandom().nextBytes(tokenBytes)
+            val token = tokenBytes.joinToString("") { "%02x".format(it) }
+            val expectedRequests = if (localRuntimeBytes != null) 2 else 1
+            val server = try {
+                ServerSocket(0, 4, InetAddress.getByName("127.0.0.1")).apply {
+                    soTimeout = 10_000
+                }
+            } catch (_: Throwable) {
+                return false
+            }
+            val syncPort = server.localPort
+            val serveThread = Thread {
+                try {
+                    for (i in 0 until expectedRequests) {
+                        server.accept().use { sock ->
+                            sock.soTimeout = 4_000
+                            val reader = BufferedReader(InputStreamReader(sock.getInputStream(), Charsets.UTF_8))
+                            val reqLine = reader.readLine().orEmpty()
+                            val out = sock.getOutputStream()
+                            val payload = when {
+                                reqLine.startsWith("GET /$token/gateway.js ") || reqLine.startsWith("GET /$token ") -> gatewayBytes
+                                localRuntimeBytes != null && reqLine.startsWith("GET /$token/local-runtime.js ") -> localRuntimeBytes
+                                else -> null
+                            }
+                            if (payload != null) {
+                                val header = "HTTP/1.1 200 OK\r\n" +
+                                    "Content-Type: application/javascript; charset=utf-8\r\n" +
+                                    "Content-Length: ${payload.size}\r\n" +
+                                    "Connection: close\r\n\r\n"
+                                out.write(header.toByteArray(Charsets.UTF_8))
+                                out.write(payload)
+                            } else {
+                                out.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n".toByteArray(Charsets.UTF_8))
+                            }
+                            out.flush()
+                        }
+                    }
+                } catch (_: Throwable) {
+                } finally {
+                    try {
+                        server.close()
+                    } catch (_: Throwable) {
+                    }
+                }
+            }
+            serveThread.isDaemon = true
+            serveThread.start()
+
+            val syncRuntimeLine = if (localRuntimeBytes != null) {
+                """curl -fsSL "http://127.0.0.1:$syncPort/$token/local-runtime.js" -o "${'$'}HOME/.hakimi-local/local-runtime.js.tmp" && mv -f "${'$'}HOME/.hakimi-local/local-runtime.js.tmp" "${'$'}HOME/.hakimi-local/local-runtime.js""""
+            } else {
+                ":"
+            }
+
+            val bashScript = """
+                set -e
+                export PREFIX=/data/data/com.termux/files/usr
+                export HOME=/data/data/com.termux/files/home
+                export PATH="${'$'}PREFIX/bin:${'$'}PATH"
+                mkdir -p "${'$'}HOME/.hakimi-local"
+                curl -fsSL "http://127.0.0.1:$syncPort/$token/gateway.js" -o "${'$'}HOME/.hakimi-local/gateway.js.tmp"
+                mv -f "${'$'}HOME/.hakimi-local/gateway.js.tmp" "${'$'}HOME/.hakimi-local/gateway.js"
+                $syncRuntimeLine
+                for d in /proc/[0-9]*; do
+                  p="${'$'}{d#/proc/}"
+                  [ "${'$'}p" = "${'$'}${'$'}" ] && continue
+                  if grep -qa "node" "${'$'}d/cmdline" 2>/dev/null && grep -qa "hakimi-local/gateway.js" "${'$'}d/cmdline" 2>/dev/null; then
+                    kill -9 "${'$'}p" 2>/dev/null || true
+                  fi
+                done
+                sleep 0.25
+                exec bash "${'$'}HOME/.hakimi-local/start.sh" "${'$'}1" "${'$'}2"
+            """.trimIndent()
+            val (ok, reason) = triggerTermuxLocalCommand(
+                context,
+                "/data/data/com.termux/files/usr/bin/bash",
+                arrayOf("-c", bashScript, "hakimi-sync", port.toString(), workspaceDir)
+            )
+            if (!ok) {
+                try {
+                    server.close()
+                } catch (_: Throwable) {
+                }
+                onLog?.invoke("同步内置本机网关失败（$reason），回退常规启动")
+                return false
+            }
+            return true
+        }
+
+        /**
+         * Ensures the running local gateway & local-runtime.js match the APK's bundled assets
+         * before invoking upgrade-sync / upgrade-install from MainActivity.
+         * Returns false when the local gateway is not running at all.
+         */
+        fun ensureLocalGatewaySynced(
+            context: Context,
+            port: Int,
+            workspaceDir: String
+        ): Boolean {
+            val health = probeGatewayHealth(port) ?: return false
+            val bundled = loadBundledGateway(context) ?: return true
+            val bundledLr = loadBundledLocalRuntime(context)
+            val expectedGw = bundled.second
+            val expectedLr = bundledLr?.second.orEmpty()
+            if (!needsLocalGatewaySync(health, expectedGw, expectedLr)) {
+                return true
+            }
+            val triggered = syncBundledLocalGatewayAndStart(
+                context = context,
+                port = port,
+                workspaceDir = workspaceDir.ifBlank { ConfigStore.DEFAULT_LOCAL_WORKSPACE },
+                gatewayBytes = bundled.first,
+                localRuntimeBytes = bundledLr?.first
+            )
+            if (!triggered) return true
+            for (attempt in 1..24) {
+                try {
+                    Thread.sleep(500)
+                } catch (_: InterruptedException) {
+                    break
+                }
+                val probe = probeGatewayHealth(port)
+                if (probe != null && !needsLocalGatewaySync(probe, expectedGw, expectedLr)) {
+                    return true
+                }
+            }
+            return probeGatewayHealth(port) != null
+        }
+
         fun postLocalGatewayApi(
             port: Int,
             apiName: String,
@@ -445,7 +641,7 @@ class SshTunnelService : Service() {
             publish(logLine = "端口映射就绪：127.0.0.1:$localPort -> 目标 Mac 127.0.0.1:${cfg.remoteGatewayPort}")
 
             var health = probeGatewayHealth(localPort)
-            val bundled = loadBundledGateway()
+            val bundled = loadBundledGateway(this)
             val expectedHash = bundled?.second.orEmpty()
             val remoteHash = health?.optString("gatewayHash", "").orEmpty()
             val needsSync = (health == null) || (expectedHash.isNotEmpty() && remoteHash != expectedHash)
@@ -523,17 +719,15 @@ class SshTunnelService : Service() {
             logLine = "启动平板本机模式 (port=$port, workspace=$workspaceDir)"
         )
         try {
-            val bundled = loadBundledGateway()
-            val bundledLocalRuntime = loadBundledLocalRuntime()
+            val bundled = loadBundledGateway(this)
+            val bundledLocalRuntime = loadBundledLocalRuntime(this)
+            val expectedGatewayHash = bundled?.second.orEmpty()
+            val expectedRuntimeHash = bundledLocalRuntime?.second.orEmpty()
             var health = probeGatewayHealth(port)
             val alreadyLive = health != null &&
                 health.optString("mode", "") == "local" &&
                 health.optBoolean("hubAlive", false)
-            val needsGatewaySync = bundled != null && (
-                health == null ||
-                    health.optString("gatewayHash", "").isBlank() ||
-                    health.optString("gatewayHash", "") != bundled.second
-                )
+            val needsGatewaySync = bundled != null && needsLocalGatewaySync(health, expectedGatewayHash, expectedRuntimeHash)
 
             if (!alreadyLive || needsGatewaySync) {
                 val synced = if (needsGatewaySync) {
@@ -541,9 +735,16 @@ class SshTunnelService : Service() {
                         phase = TunnelPhase.CONNECTING,
                         connectionMode = ConfigStore.MODE_LOCAL,
                         message = "正在同步最新版内置网关到平板本机…",
-                        logLine = "检测到本机网关版本差异，自动同步内置 gateway.js (${bundled.second.take(10)})"
+                        logLine = "检测到本机网关/运行时版本差异，自动同步内置 gateway.js (${expectedGatewayHash.take(10)})"
                     )
-                    syncBundledLocalGatewayAndStart(port, workspaceDir, bundled.first, bundledLocalRuntime?.first)
+                    syncBundledLocalGatewayAndStart(
+                        context = this,
+                        port = port,
+                        workspaceDir = workspaceDir,
+                        gatewayBytes = bundled.first,
+                        localRuntimeBytes = bundledLocalRuntime?.first,
+                        onLog = { line -> publish(logLine = line) }
+                    )
                 } else {
                     false
                 }
@@ -569,8 +770,8 @@ class SshTunnelService : Service() {
                     val probe = probeGatewayHealth(port)
                     if (probe != null) {
                         health = probe
-                        val hashMatches = bundled == null || probe.optString("gatewayHash", "") == bundled.second
-                        if (probe.optBoolean("hubAlive", false) && (!synced || hashMatches)) break
+                        val syncedUpToDate = !needsLocalGatewaySync(probe, expectedGatewayHash, expectedRuntimeHash)
+                        if (probe.optBoolean("hubAlive", false) && (!synced || syncedUpToDate)) break
                     }
                 }
             }
@@ -609,103 +810,6 @@ class SshTunnelService : Service() {
         }
     }
 
-    private fun syncBundledLocalGatewayAndStart(
-        port: Int,
-        workspaceDir: String,
-        gatewayBytes: ByteArray,
-        localRuntimeBytes: ByteArray? = null
-    ): Boolean {
-        if (!isTermuxInstalled(this) || !hasTermuxRunCommandPermission(this)) return false
-        val tokenBytes = ByteArray(16)
-        SecureRandom().nextBytes(tokenBytes)
-        val token = tokenBytes.joinToString("") { "%02x".format(it) }
-        val expectedRequests = if (localRuntimeBytes != null) 2 else 1
-        val server = try {
-            ServerSocket(0, 4, InetAddress.getByName("127.0.0.1")).apply {
-                soTimeout = 10_000
-            }
-        } catch (_: Throwable) {
-            return false
-        }
-        val syncPort = server.localPort
-        val serveThread = Thread {
-            try {
-                for (i in 0 until expectedRequests) {
-                    server.accept().use { sock ->
-                        sock.soTimeout = 4_000
-                        val reader = BufferedReader(InputStreamReader(sock.getInputStream(), Charsets.UTF_8))
-                        val reqLine = reader.readLine().orEmpty()
-                        val out = sock.getOutputStream()
-                        val payload = when {
-                            reqLine.startsWith("GET /$token/gateway.js ") || reqLine.startsWith("GET /$token ") -> gatewayBytes
-                            localRuntimeBytes != null && reqLine.startsWith("GET /$token/local-runtime.js ") -> localRuntimeBytes
-                            else -> null
-                        }
-                        if (payload != null) {
-                            val header = "HTTP/1.1 200 OK\r\n" +
-                                "Content-Type: application/javascript; charset=utf-8\r\n" +
-                                "Content-Length: ${payload.size}\r\n" +
-                                "Connection: close\r\n\r\n"
-                            out.write(header.toByteArray(Charsets.UTF_8))
-                            out.write(payload)
-                        } else {
-                            out.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n".toByteArray(Charsets.UTF_8))
-                        }
-                        out.flush()
-                    }
-                }
-            } catch (_: Throwable) {
-            } finally {
-                try {
-                    server.close()
-                } catch (_: Throwable) {
-                }
-            }
-        }
-        serveThread.isDaemon = true
-        serveThread.start()
-
-        val syncRuntimeLine = if (localRuntimeBytes != null) {
-            """curl -fsSL "http://127.0.0.1:$syncPort/$token/local-runtime.js" -o "${'$'}HOME/.hakimi-local/local-runtime.js.tmp" && mv -f "${'$'}HOME/.hakimi-local/local-runtime.js.tmp" "${'$'}HOME/.hakimi-local/local-runtime.js""""
-        } else {
-            ":"
-        }
-
-        val bashScript = """
-            set -e
-            export PREFIX=/data/data/com.termux/files/usr
-            export HOME=/data/data/com.termux/files/home
-            export PATH="${'$'}PREFIX/bin:${'$'}PATH"
-            mkdir -p "${'$'}HOME/.hakimi-local"
-            curl -fsSL "http://127.0.0.1:$syncPort/$token/gateway.js" -o "${'$'}HOME/.hakimi-local/gateway.js.tmp"
-            mv -f "${'$'}HOME/.hakimi-local/gateway.js.tmp" "${'$'}HOME/.hakimi-local/gateway.js"
-            $syncRuntimeLine
-            for d in /proc/[0-9]*; do
-              p="${'$'}{d#/proc/}"
-              [ "${'$'}p" = "${'$'}${'$'}" ] && continue
-              if grep -qa "node" "${'$'}d/cmdline" 2>/dev/null && grep -qa "hakimi-local/gateway.js" "${'$'}d/cmdline" 2>/dev/null; then
-                kill -9 "${'$'}p" 2>/dev/null || true
-              fi
-            done
-            sleep 0.25
-            exec bash "${'$'}HOME/.hakimi-local/start.sh" "${'$'}1" "${'$'}2"
-        """.trimIndent()
-        val (ok, reason) = triggerTermuxLocalCommand(
-            this,
-            "/data/data/com.termux/files/usr/bin/bash",
-            arrayOf("-c", bashScript, "hakimi-sync", port.toString(), workspaceDir)
-        )
-        if (!ok) {
-            try {
-                server.close()
-            } catch (_: Throwable) {
-            }
-            publish(logLine = "同步内置本机网关失败（$reason），回退常规启动")
-            return false
-        }
-        return true
-    }
-
     private fun startLocalWatchdog(port: Int) {
         watchdogFuture?.cancel(true)
         var consecutiveFailures = 0
@@ -737,47 +841,6 @@ class SshTunnelService : Service() {
                 stopSelf()
             }
         }, 5, 5, TimeUnit.SECONDS)
-    }
-
-    private fun probeGatewayHealth(localPort: Int): JSONObject? {
-        return try {
-            val conn = (URL("http://127.0.0.1:$localPort/__hakimi__/health").openConnection() as HttpURLConnection).apply {
-                requestMethod = "GET"
-                connectTimeout = 2500
-                readTimeout = 2500
-                useCaches = false
-            }
-            try {
-                if (conn.responseCode != 200) return null
-                val body = BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { it.readText() }
-                val json = JSONObject(body)
-                if (json.optBoolean("ok", false)) json else null
-            } finally {
-                conn.disconnect()
-            }
-        } catch (_: Throwable) {
-            null
-        }
-    }
-
-    private fun loadBundledGateway(): Pair<ByteArray, String>? {
-        return try {
-            val bytes = assets.open("gateway.js").use { it.readBytes() }
-            val hash = assets.open("gateway.sha256").bufferedReader(Charsets.UTF_8).use { it.readText().trim() }
-            if (bytes.isEmpty()) null else Pair(bytes, hash)
-        } catch (_: Throwable) {
-            null
-        }
-    }
-
-    private fun loadBundledLocalRuntime(): Pair<ByteArray, String>? {
-        return try {
-            val bytes = assets.open("local-runtime.js").use { it.readBytes() }
-            val hash = assets.open("local-runtime.sha256").bufferedReader(Charsets.UTF_8).use { it.readText().trim() }
-            if (bytes.isEmpty()) null else Pair(bytes, hash)
-        } catch (_: Throwable) {
-            null
-        }
     }
 
     private fun syncAndRestartRemoteGateway(session: Session, port: Int, gatewayBytes: ByteArray) {

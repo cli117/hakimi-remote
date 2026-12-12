@@ -2,6 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const crypto = require('crypto');
 const http = require('http');
 const fs = require('fs');
 const os = require('os');
@@ -907,4 +908,127 @@ test('local-runtime start never acquires Termux wake lock unless --wake-lock is 
 
   const src = fs.readFileSync(path.join(__dirname, 'local-runtime.js'), 'utf8');
   assert.match(src, /if\s*\(\s*args\.wakeLock\s*===\s*true\s*\)\s*\{\s*tryTermuxWakeLock\(true\);/);
+});
+
+test('patchElfBinaryWithCore executes region-unlock-core.py contract (with struct injected), verifies post-patch, and stays idempotent', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hakimi-patch-elf-test-'));
+  try {
+    // Faithful minimal core implementing the exact region-unlock-core.py API WITHOUT `import struct` at top
+    const corePath = path.join(tmpDir, 'region-unlock-core.py');
+    fs.writeFileSync(
+      corePath,
+      [
+        'REGION_FUNCS = ("authclient.checkFreeTierEligibility", "authclient.ValidateAndOnboardAccount")',
+        'def parse_elf64_container(data, err_cls=RuntimeError):',
+        '    if len(data) < 64 or data[:4] != b"\\x7fELF":',
+        '        raise err_cls("not an ELF binary")',
+        '    mach = struct.unpack_from("<H", data, 18)[0]',
+        '    return {"format": "ELF64", "arch": "arm64" if mach == 0xB7 else "x86-64", "text_off": 64, "text_va": 64, "text_size": len(data) - 64}',
+        'def find_go_region_funcs(data, container, targets=REGION_FUNCS, err_cls=RuntimeError):',
+        '    return {"authclient.checkFreeTierEligibility": {"name": "authclient.checkFreeTierEligibility", "fn_start": 64, "fn_end": len(data)}}, 64, 64, "test", 1',
+        'def analyze_region_a64(b, fn_s, fn_e, fn_name=""):',
+        '    off = 64',
+        '    cur = bytes(b[off:off+4])',
+        '    orig = struct.pack("<I", 0xB40009A4)',
+        '    patched = struct.pack("<I", 0x1400004D)',
+        '    if cur == orig:',
+        '        return {"ok": True, "status": "unpatched", "arch": "arm64", "branch_offset": off, "current_bytes": cur, "patched_bytes": patched}',
+        '    if cur == patched:',
+        '        return {"ok": True, "status": "patched", "arch": "arm64", "branch_offset": off, "current_bytes": cur, "patched_bytes": patched}',
+        '    return {"ok": False, "status": "pattern_missing", "error": "unexpected bytes"}',
+        'def analyze_region_x64(b, fn_s, fn_e, fn_name=""):',
+        '    return {"ok": False, "status": "pattern_missing", "error": "x64 unused in test"}',
+        'def select_region_candidate(evaluated):',
+        '    return evaluated[0]',
+      ].join('\n'),
+      'utf8'
+    );
+
+    const binPath = path.join(tmpDir, 'language_server');
+    const elfBuf = Buffer.alloc(128, 0);
+    Buffer.from([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1, 0]).copy(elfBuf, 0);
+    elfBuf.writeUInt16LE(0xb7, 18); // EM_AARCH64
+    elfBuf.writeUInt32LE(0xb40009a4, 64); // unpatched cbz
+    fs.writeFileSync(binPath, elfBuf);
+
+    const first = lrMod.patchElfBinaryWithCore(binPath, corePath);
+    assert.equal(first, 'PATCHED @0x40');
+    const afterBuf = fs.readFileSync(binPath);
+    assert.equal(afterBuf.readUInt32LE(64), 0x1400004d);
+
+    const second = lrMod.patchElfBinaryWithCore(binPath, corePath);
+    assert.equal(second, 'ALREADY_PATCHED');
+
+    // Invalid binary produces concise error without dumping inline Python source
+    const badPath = path.join(tmpDir, 'not-elf');
+    fs.writeFileSync(badPath, Buffer.from('not an elf'));
+    assert.throws(
+      () => lrMod.patchElfBinaryWithCore(badPath, corePath),
+      (err) => {
+        assert.match(err.message, /Not a valid ELF64 binary/);
+        assert.doesNotMatch(err.message, /import os, struct/);
+        return true;
+      }
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('local gateway /__hakimi__/health exposes localRuntimeHash and hot-reloads modified local-runtime.js', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'hakimi-lr-hash-test-'));
+  const distDir = path.join(tmpRoot, 'dist');
+  fs.mkdirSync(path.join(distDir, 'i18n'), { recursive: true });
+  fs.writeFileSync(path.join(distDir, 'i18n', 'i18n-runtime.js'), '');
+  fs.writeFileSync(path.join(distDir, 'i18n', 'zh-CN.json'), '{}');
+  fs.writeFileSync(path.join(distDir, 'meter-core.js'), '');
+  fs.writeFileSync(path.join(distDir, 'meter-renderer.js'), '');
+  fs.writeFileSync(path.join(distDir, 'modular-installer.js'), 'module.exports = { buildMarkdownMainWorldPatchScript: () => "" };');
+  fs.writeFileSync(path.join(distDir, 'modules-config.js'), 'module.exports = { loadModulesConfig: () => ({ modules: { chinese: { enabled: true } } }), toggleModule: () => ({ ok: true }) };');
+  fs.writeFileSync(path.join(distDir, 'meter-storage.js'), 'module.exports = { getPluginSettings: () => ({ ok: true }), savePluginSettings: () => ({ ok: true }), recordApiCalls: () => ({ ok: true }) };');
+
+  const lrPath = path.join(tmpRoot, 'local-runtime.js');
+  const lrV1 = 'module.exports = { getRuntimePaths: (d) => ({ root: d }), checkUpdates: async () => ({ ok: true, hasAnyUpdate: false, official: { installedVersion: "2.39.0", latestVersion: "2.39.0", hasUpdate: false }, hakimi: { installedSha: "aaa1111", latestSha: "aaa1111", hasUpdate: false } }) };\n';
+  fs.writeFileSync(lrPath, lrV1);
+  const hash1 = crypto.createHash('sha256').update(lrV1).digest('hex');
+
+  const gw = gwMod.createCompanionGatewayServer({
+    mode: 'local',
+    payloadDistDir: distDir,
+    localRuntimeDir: tmpRoot,
+    oauthTokenPath: path.join(tmpRoot, 'oauth'),
+    resolveHub: async () => null,
+  });
+  const addr = await gw.listen(0);
+  const port = addr.port;
+
+  try {
+    const h1 = JSON.parse((await fetchRaw(port, '/__hakimi__/health')).body);
+    assert.equal(h1.localRuntimeHash, hash1);
+
+    const sync1 = JSON.parse((await fetchRaw(port, '/__hakimi__/api/upgrade-sync', { method: 'POST', body: '{}' })).body);
+    assert.equal(sync1.official.latestVersion, '2.39.0');
+
+    // Update local-runtime.js on disk with different size/content
+    const lrV2 = 'module.exports = { getRuntimePaths: (d) => ({ root: d }), checkUpdates: async () => ({ ok: true, hasAnyUpdate: true, official: { installedVersion: "2.39.0", latestVersion: "2.40.0", hasUpdate: true }, hakimi: { installedSha: "aaa1111", latestSha: "bbb2222", hasUpdate: true } }) }; // v2\n';
+    fs.writeFileSync(lrPath, lrV2);
+    const hash2 = crypto.createHash('sha256').update(lrV2).digest('hex');
+
+    const h2 = JSON.parse((await fetchRaw(port, '/__hakimi__/health')).body);
+    assert.equal(h2.localRuntimeHash, hash2);
+
+    const sync2 = JSON.parse((await fetchRaw(port, '/__hakimi__/api/upgrade-sync', { method: 'POST', body: '{}' })).body);
+    assert.equal(sync2.official.latestVersion, '2.40.0');
+    assert.equal(sync2.hasAnyUpdate, true);
+  } finally {
+    await gw.close();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('extractGatewayVersion parses GATEWAY_VERSION cleanly and prevents older remote downgrade checks', () => {
+  assert.equal(lrMod.extractGatewayVersion("const GATEWAY_VERSION = '1.4.2';"), '1.4.2');
+  assert.equal(lrMod.extractGatewayVersion('const GATEWAY_VERSION = "1.4.3";'), '1.4.3');
+  assert.equal(lrMod.extractGatewayVersion('no version here'), '');
+  assert.equal(lrMod.compareSemver('1.4.2', '1.4.3') < 0, true);
 });
