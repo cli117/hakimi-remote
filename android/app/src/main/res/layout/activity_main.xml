@@ -385,14 +385,15 @@
                         <TextView
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
-                            android:text="隐形侧边斜上滑"
+                            android:text="隐形角落斜滑"
                             android:textColor="@color/apple_label"
                             android:textSize="15sp" />
 
                         <TextView
+                            android:id="@+id/tvAssistEdgeGestureSub"
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
-                            android:text="右边缘中段向左上斜滑，任意界面即呼即用"
+                            android:text="左下角向右上斜滑，不挡侧边返回与原子工作台"
                             android:textColor="@color/apple_label_secondary"
                             android:textSize="12sp" />
                     </LinearLayout>
@@ -405,6 +406,53 @@
                         app:thumbTint="@android:color/white"
                         app:trackDecorationTint="@android:color/transparent"
                         app:trackTint="@color/ios_switch_track" />
+                </LinearLayout>
+
+                <!-- Sub-row: Corner picker (visible when corner swipe enabled) -->
+                <LinearLayout
+                    android:id="@+id/layoutAssistEdgeCorner"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="vertical"
+                    android:visibility="gone">
+
+                    <View
+                        android:layout_width="match_parent"
+                        android:layout_height="0.5dp"
+                        android:layout_marginStart="60dp"
+                        android:background="@color/apple_separator" />
+
+                    <LinearLayout
+                        android:id="@+id/rowAssistEdgeCorner"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:background="?attr/selectableItemBackground"
+                        android:clickable="true"
+                        android:focusable="true"
+                        android:gravity="center_vertical"
+                        android:minHeight="50dp"
+                        android:orientation="horizontal"
+                        android:paddingStart="60dp"
+                        android:paddingEnd="16dp"
+                        android:paddingVertical="8dp">
+
+                        <TextView
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_marginEnd="10dp"
+                            android:layout_weight="1"
+                            android:text="触发角落"
+                            android:textColor="@color/apple_label"
+                            android:textSize="14.5sp" />
+
+                        <TextView
+                            android:id="@+id/tvAssistEdgeCornerValue"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:text="左下角（推荐） ›"
+                            android:textColor="@color/apple_label_secondary"
+                            android:textSize="13.5sp" />
+                    </LinearLayout>
                 </LinearLayout>
 
                 <View

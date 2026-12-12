@@ -287,4 +287,64 @@ class WakeWordAndFlClashTest {
         assertEquals(3, lines.size)
         assertTrue(lines.contains("h éi j ié m ǐ n ài @嘿Gemini"))
     }
+
+    @Test
+    fun cornerSwipeDetectorMatchesAllFourCornersAndRejectsStraightEdgeSwipes() {
+        val d = 2.0f // 2px per dp
+        // Bottom-left: swipe up-right (dx > 0, dy < 0)
+        assertTrue(
+            AssistEdgeGestureService.isCornerDiagonalTrigger(
+                AssistEdgeGestureService.CORNER_BOTTOM_LEFT,
+                downX = 10f, downY = 1000f, curX = 120f, curY = 890f, density = d
+            )
+        )
+        // Reject straight horizontal back swipe from bottom-left
+        assertFalse(
+            AssistEdgeGestureService.isCornerDiagonalTrigger(
+                AssistEdgeGestureService.CORNER_BOTTOM_LEFT,
+                downX = 10f, downY = 1000f, curX = 180f, curY = 990f, density = d
+            )
+        )
+        // Reject straight vertical swipe from bottom-left
+        assertFalse(
+            AssistEdgeGestureService.isCornerDiagonalTrigger(
+                AssistEdgeGestureService.CORNER_BOTTOM_LEFT,
+                downX = 10f, downY = 1000f, curX = 20f, curY = 820f, density = d
+            )
+        )
+        // Top-left: swipe down-right (dx > 0, dy > 0)
+        assertTrue(
+            AssistEdgeGestureService.isCornerDiagonalTrigger(
+                AssistEdgeGestureService.CORNER_TOP_LEFT,
+                downX = 10f, downY = 10f, curX = 120f, curY = 120f, density = d
+            )
+        )
+        assertFalse(
+            AssistEdgeGestureService.isCornerDiagonalTrigger(
+                AssistEdgeGestureService.CORNER_TOP_LEFT,
+                downX = 10f, downY = 10f, curX = 120f, curY = 20f, density = d
+            )
+        )
+        // Top-right: swipe down-left (dx < 0, dy > 0)
+        assertTrue(
+            AssistEdgeGestureService.isCornerDiagonalTrigger(
+                AssistEdgeGestureService.CORNER_TOP_RIGHT,
+                downX = 1000f, downY = 10f, curX = 890f, curY = 120f, density = d
+            )
+        )
+        // Bottom-right: swipe up-left (dx < 0, dy < 0)
+        assertTrue(
+            AssistEdgeGestureService.isCornerDiagonalTrigger(
+                AssistEdgeGestureService.CORNER_BOTTOM_RIGHT,
+                downX = 1000f, downY = 1000f, curX = 890f, curY = 890f, density = d
+            )
+        )
+        // Reject short accidental corner tap
+        assertFalse(
+            AssistEdgeGestureService.isCornerDiagonalTrigger(
+                AssistEdgeGestureService.CORNER_BOTTOM_RIGHT,
+                downX = 1000f, downY = 1000f, curX = 960f, curY = 960f, density = d
+            )
+        )
+    }
 }

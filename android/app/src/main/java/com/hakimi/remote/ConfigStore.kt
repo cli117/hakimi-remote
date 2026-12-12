@@ -25,6 +25,7 @@ data class TunnelConfig(
     val assistTtsEnabled: Boolean = true,
     val assistIncludeScreen: Boolean = true,
     val assistEdgeGestureEnabled: Boolean = false,
+    val assistEdgeCorner: Int = AssistEdgeGestureService.CORNER_BOTTOM_LEFT,
     val assistWakeWordEnabled: Boolean = false,
     val assistWakeWordScreenOnly: Boolean = true,
     val assistWakeWordSensitivity: Int = WakeWordAudioProcessor.SENSITIVITY_STANDARD,
@@ -83,6 +84,8 @@ class ConfigStore(context: Context) {
         assistTtsEnabled = prefs.getBoolean("assistTtsEnabled", true),
         assistIncludeScreen = prefs.getBoolean("assistIncludeScreen", true),
         assistEdgeGestureEnabled = prefs.getBoolean("assistEdgeGestureEnabled", false),
+        assistEdgeCorner = prefs.getInt("assistEdgeCorner", AssistEdgeGestureService.CORNER_BOTTOM_LEFT)
+            .coerceIn(AssistEdgeGestureService.CORNER_BOTTOM_LEFT, AssistEdgeGestureService.CORNER_BOTTOM_RIGHT),
         assistWakeWordEnabled = prefs.getBoolean("assistWakeWordEnabled", false),
         assistWakeWordScreenOnly = prefs.getBoolean("assistWakeWordScreenOnly", true),
         assistWakeWordSensitivity = prefs.getInt("assistWakeWordSensitivity", WakeWordAudioProcessor.SENSITIVITY_STANDARD)
@@ -121,6 +124,13 @@ class ConfigStore(context: Context) {
             .putBoolean("assistTtsEnabled", cfg.assistTtsEnabled)
             .putBoolean("assistIncludeScreen", cfg.assistIncludeScreen)
             .putBoolean("assistEdgeGestureEnabled", cfg.assistEdgeGestureEnabled)
+            .putInt(
+                "assistEdgeCorner",
+                cfg.assistEdgeCorner.coerceIn(
+                    AssistEdgeGestureService.CORNER_BOTTOM_LEFT,
+                    AssistEdgeGestureService.CORNER_BOTTOM_RIGHT
+                )
+            )
             .putBoolean("assistWakeWordEnabled", cfg.assistWakeWordEnabled)
             .putBoolean("assistWakeWordScreenOnly", cfg.assistWakeWordScreenOnly)
             .putInt(
@@ -160,6 +170,7 @@ class ConfigStore(context: Context) {
         ttsEnabled: Boolean? = null,
         includeScreen: Boolean? = null,
         edgeGestureEnabled: Boolean? = null,
+        edgeCorner: Int? = null,
         wakeWordEnabled: Boolean? = null,
         wakeWordScreenOnly: Boolean? = null,
         wakeWordSensitivity: Int? = null,
@@ -173,6 +184,15 @@ class ConfigStore(context: Context) {
         if (ttsEnabled != null) editor.putBoolean("assistTtsEnabled", ttsEnabled)
         if (includeScreen != null) editor.putBoolean("assistIncludeScreen", includeScreen)
         if (edgeGestureEnabled != null) editor.putBoolean("assistEdgeGestureEnabled", edgeGestureEnabled)
+        if (edgeCorner != null) {
+            editor.putInt(
+                "assistEdgeCorner",
+                edgeCorner.coerceIn(
+                    AssistEdgeGestureService.CORNER_BOTTOM_LEFT,
+                    AssistEdgeGestureService.CORNER_BOTTOM_RIGHT
+                )
+            )
+        }
         if (wakeWordEnabled != null) editor.putBoolean("assistWakeWordEnabled", wakeWordEnabled)
         if (wakeWordScreenOnly != null) editor.putBoolean("assistWakeWordScreenOnly", wakeWordScreenOnly)
         if (wakeWordSensitivity != null) {

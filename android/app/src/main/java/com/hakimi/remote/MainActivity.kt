@@ -54,7 +54,10 @@ class MainActivity : AppCompatActivity() {
     private lateinit var etLocalWorkspace: EditText
     private lateinit var tvAssistDefaultStatus: TextView
     private lateinit var swAssistAutoListen: MaterialSwitch
+    private lateinit var tvAssistEdgeGestureSub: TextView
     private lateinit var swAssistEdgeGesture: MaterialSwitch
+    private lateinit var layoutAssistEdgeCorner: View
+    private lateinit var tvAssistEdgeCornerValue: TextView
     private lateinit var tvWakeWordSub: TextView
     private lateinit var swAssistWakeWord: MaterialSwitch
     private lateinit var layoutWakeWordScreenOnly: View
@@ -137,7 +140,10 @@ class MainActivity : AppCompatActivity() {
         etLocalWorkspace = findViewById(R.id.etLocalWorkspace)
         tvAssistDefaultStatus = findViewById(R.id.tvAssistDefaultStatus)
         swAssistAutoListen = findViewById(R.id.swAssistAutoListen)
+        tvAssistEdgeGestureSub = findViewById(R.id.tvAssistEdgeGestureSub)
         swAssistEdgeGesture = findViewById(R.id.swAssistEdgeGesture)
+        layoutAssistEdgeCorner = findViewById(R.id.layoutAssistEdgeCorner)
+        tvAssistEdgeCornerValue = findViewById(R.id.tvAssistEdgeCornerValue)
         tvWakeWordSub = findViewById(R.id.tvWakeWordSub)
         swAssistWakeWord = findViewById(R.id.swAssistWakeWord)
         layoutWakeWordScreenOnly = findViewById(R.id.layoutWakeWordScreenOnly)
@@ -200,7 +206,9 @@ class MainActivity : AppCompatActivity() {
                 if (Settings.canDrawOverlays(this)) {
                     store.saveAssistPrefs(edgeGestureEnabled = true)
                     AssistEdgeGestureService.start(this, showHint = true)
-                    Toast.makeText(this, "已开启：从右侧中段向左上斜滑即可呼出", Toast.LENGTH_LONG).show()
+                    val spec = AssistEdgeGestureService.cornerSpecFor(store.load().assistEdgeCorner)
+                    syncAssistEdgeGestureUi()
+                    Toast.makeText(this, "已开启：${spec.swipeHint}", Toast.LENGTH_LONG).show()
                 } else {
                     store.saveAssistPrefs(edgeGestureEnabled = true)
                     Toast.makeText(this, "请授予「显示在其他应用上层」权限后返回", Toast.LENGTH_LONG).show()
@@ -219,7 +227,11 @@ class MainActivity : AppCompatActivity() {
             } else {
                 store.saveAssistPrefs(edgeGestureEnabled = false)
                 AssistEdgeGestureService.stop(this)
+                syncAssistEdgeGestureUi()
             }
+        }
+        findViewById<View>(R.id.rowAssistEdgeCorner).setOnClickListener {
+            showEdgeCornerPickerDialog()
         }
         swAssistWakeWord.setOnCheckedChangeListener { buttonView, checked ->
             if (!buttonView.isPressed) return@setOnCheckedChangeListener
@@ -481,6 +493,10 @@ class MainActivity : AppCompatActivity() {
         etLocalWorkspace.setText(cfg.localWorkspaceDir)
         swAssistAutoListen.isChecked = cfg.assistAutoListen
         swAssistEdgeGesture.isChecked = cfg.assistEdgeGestureEnabled && Settings.canDrawOverlays(this)
+        layoutAssistEdgeCorner.visibility = if (swAssistEdgeGesture.isChecked) View.VISIBLE else View.GONE
+        val edgeSpec = AssistEdgeGestureService.cornerSpecFor(cfg.assistEdgeCorner)
+        tvAssistEdgeGestureSub.text = edgeSpec.swipeHint
+        tvAssistEdgeCornerValue.text = "${edgeSpec.shortLabel} ›"
         swAssistWakeWord.isChecked = cfg.assistWakeWordEnabled && WakeWordManager.hasRecordAudioPermission(this)
         swAssistWakeWordScreenOnly.isChecked = cfg.assistWakeWordScreenOnly
         layoutWakeWordScreenOnly.visibility = if (swAssistWakeWord.isChecked) View.VISIBLE else View.GONE
@@ -580,18 +596,42 @@ class MainActivity : AppCompatActivity() {
         if (!::swAssistEdgeGesture.isInitialized) return
         val cfg = store.load()
         val canOverlay = Settings.canDrawOverlays(this)
+        val spec = AssistEdgeGestureService.cornerSpecFor(cfg.assistEdgeCorner)
+        tvAssistEdgeGestureSub.text = spec.swipeHint
+        tvAssistEdgeCornerValue.text = "${spec.shortLabel} ›"
         if (cfg.assistEdgeGestureEnabled && canOverlay) {
             val wasRunning = AssistEdgeGestureService.isRunning
             if (!wasRunning) {
                 AssistEdgeGestureService.start(this, showHint = true)
             }
             swAssistEdgeGesture.isChecked = true
+            layoutAssistEdgeCorner.visibility = View.VISIBLE
         } else {
             swAssistEdgeGesture.isChecked = false
+            layoutAssistEdgeCorner.visibility = View.GONE
             if (AssistEdgeGestureService.isRunning) {
                 AssistEdgeGestureService.stop(this)
             }
         }
+    }
+
+    private fun showEdgeCornerPickerDialog() {
+        val cfg = store.load()
+        val corners = AssistEdgeGestureService.ALL_CORNERS
+        val labels = corners.map { it.dialogLabel }.toTypedArray()
+        val curIdx = corners.indexOfFirst { it.id == cfg.assistEdgeCorner }.coerceAtLeast(0)
+        AlertDialog.Builder(this)
+            .setTitle("选择斜滑触发角落")
+            .setSingleChoiceItems(labels, curIdx) { dialog, which ->
+                val chosen = corners[which]
+                store.saveAssistPrefs(edgeCorner = chosen.id)
+                AssistEdgeGestureService.start(this, showHint = true)
+                syncAssistEdgeGestureUi()
+                Toast.makeText(this, "已切换至：${chosen.swipeHint}", Toast.LENGTH_SHORT).show()
+                dialog.dismiss()
+            }
+            .setNegativeButton("取消", null)
+            .show()
     }
 
     private fun refreshWakeWordUi() {
