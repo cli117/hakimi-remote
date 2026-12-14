@@ -72,6 +72,52 @@ class WakeWordAndFlClashTest {
                 lastAttemptMs = 10_000L
             )
         )
+        // Remote SSH mode -> NEVER auto-start FlClash (must not hijack intranet VPN)
+        assertFalse(
+            FlClashAutoStarter.shouldTriggerAutoStart(
+                enabled = true,
+                vpnActive = false,
+                flClashInstalled = true,
+                nowMs = 20_000L,
+                lastAttemptMs = 0L,
+                connectionMode = ConfigStore.MODE_SSH
+            )
+        )
+    }
+
+    @Test
+    fun flClashEffectiveModeRespectsOverrideAndActiveTunnelMode() {
+        assertTrue(FlClashAutoStarter.shouldAutoStartForMode(ConfigStore.MODE_LOCAL))
+        assertFalse(FlClashAutoStarter.shouldAutoStartForMode(ConfigStore.MODE_SSH))
+
+        // Connected SSH tunnel overrides local default config so assist/workspace won't trigger FlClash
+        assertEquals(
+            ConfigStore.MODE_SSH,
+            FlClashAutoStarter.resolveEffectiveMode(
+                configuredMode = ConfigStore.MODE_LOCAL,
+                activeTunnelPhase = TunnelPhase.CONNECTED,
+                activeTunnelMode = ConfigStore.MODE_SSH
+            )
+        )
+        // Disconnected tunnel falls back to configured mode
+        assertEquals(
+            ConfigStore.MODE_LOCAL,
+            FlClashAutoStarter.resolveEffectiveMode(
+                configuredMode = ConfigStore.MODE_LOCAL,
+                activeTunnelPhase = TunnelPhase.DISCONNECTED,
+                activeTunnelMode = ConfigStore.MODE_SSH
+            )
+        )
+        // Explicit modeOverride wins over everything
+        assertEquals(
+            ConfigStore.MODE_LOCAL,
+            FlClashAutoStarter.resolveEffectiveMode(
+                configuredMode = ConfigStore.MODE_SSH,
+                activeTunnelPhase = TunnelPhase.CONNECTED,
+                activeTunnelMode = ConfigStore.MODE_SSH,
+                modeOverride = ConfigStore.MODE_LOCAL
+            )
+        )
     }
 
     @Test

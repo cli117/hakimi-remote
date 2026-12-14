@@ -8,11 +8,22 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.LinkProperties
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import com.jcraft.jsch.JSch
 import com.jcraft.jsch.Session
+import java.net.ConnectException
+import java.net.InetSocketAddress
+import java.net.NoRouteToHostException
+import java.net.Socket
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -21,6 +32,8 @@ import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 data class T3PortForwardRule(
     val localPort: Int,
@@ -40,7 +53,16 @@ data class T3TunnelSnapshot(
     val message: String = "未连接",
     val endpointLabel: String = "",
     val activeRules: List<T3PortForwardRule> = emptyList(),
-    val logs: List<String> = emptyList()
+    val logs: List<String> = emptyList(),
+    val needsIntranetVpn: Boolean = false,
+    val vpnActiveAtFailure: Boolean = false,
+    val waitingForVpn: Boolean = false,
+    val waitingVpnLabel: String = ""
+)
+
+internal data class T3ProbeFailure(
+    val needsIntranetVpn: Boolean,
+    val message: String
 )
 
 class T3TunnelService : Service() {
@@ -49,11 +71,18 @@ class T3TunnelService : Service() {
         const val T3_PACKAGE_NAME = "com.t3tools.t3code"
         const val ACTION_START = "com.hakimi.remote.T3_ACTION_START"
         const val ACTION_STOP = "com.hakimi.remote.T3_ACTION_STOP"
+        const val ACTION_WAIT_VPN = "com.hakimi.remote.T3_ACTION_WAIT_VPN"
+        const val EXTRA_VPN_LABEL = "extra_vpn_label"
+        const val EXTRA_AUTO_LAUNCH_T3 = "extra_auto_launch_t3"
         private const val CHANNEL_ID = "hakimi_t3_tunnel_channel"
         private const val NOTIF_ID = 18082
         private const val WATCHDOG_INTERVAL_SEC = 8L
         private const val BASE_RECONNECT_DELAY_SEC = 3L
         private const val MAX_RECONNECT_DELAY_SEC = 10L
+        private const val INTRANET_PROBE_TIMEOUT_MS = 2_500
+        private const val VPN_WAIT_PROBE_TIMEOUT_MS = 1_500
+        private const val VPN_WAIT_POLL_INTERVAL_SEC = 2L
+        private const val VPN_WAIT_TIMEOUT_SEC = 90L
 
         @Volatile
         var snapshot: T3TunnelSnapshot = T3TunnelSnapshot()
@@ -86,6 +115,23 @@ class T3TunnelService : Service() {
         fun stopTunnel(context: Context) {
             val intent = Intent(context, T3TunnelService::class.java).setAction(ACTION_STOP)
             context.startService(intent)
+        }
+
+        fun startWaitingForVpn(
+            context: Context,
+            vpnLabel: String,
+            autoLaunchT3: Boolean = true
+        ) {
+            val intent = Intent(context, T3TunnelService::class.java).apply {
+                action = ACTION_WAIT_VPN
+                putExtra(EXTRA_VPN_LABEL, vpnLabel)
+                putExtra(EXTRA_AUTO_LAUNCH_T3, autoLaunchT3)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                context.startForegroundService(intent)
+            } else {
+                context.startService(intent)
+            }
         }
 
         fun isT3Installed(context: Context): Boolean {
@@ -205,13 +251,82 @@ class T3TunnelService : Service() {
             }
         }
 
+        internal fun shouldResetSnapshotOnDestroy(phase: TunnelPhase): Boolean {
+            return phase == TunnelPhase.CONNECTED || phase == TunnelPhase.CONNECTING
+        }
+
+        internal fun formatWaitForVpnStatus(
+            host: String,
+            vpnLabel: String,
+            autoStoppedFlClash: Boolean
+        ): String {
+            val header = if (autoStoppedFlClash) {
+                "已自动关闭 FlClash，等待${vpnLabel}连通…"
+            } else {
+                "内网主机 $host 暂不可达，等待${vpnLabel}连通…"
+            }
+            return "$header\n右上下滑点「${vpnLabel}」快捷开关，或点下方打开${vpnLabel}（连上自动进 T3）"
+        }
+
+        internal fun classifyIntranetProbeFailure(
+            host: String,
+            err: Throwable,
+            vpnActive: Boolean
+        ): T3ProbeFailure {
+            val isPrivate = VpnHelper.isPrivateOrIntranetHost(host)
+            val msg = err.message.orEmpty()
+            val lower = msg.lowercase(Locale.US)
+            val isRefused = err is ConnectException || lower.contains("connection refused") || lower.contains("econnrefused")
+            val isReachabilityErr = err is SocketTimeoutException ||
+                err is NoRouteToHostException ||
+                err is UnknownHostException ||
+                lower.contains("timed out") ||
+                lower.contains("timeout") ||
+                lower.contains("unreachable") ||
+                lower.contains("no route") ||
+                lower.contains("enetunreach") ||
+                lower.contains("ehostunreach")
+            if (!isPrivate) {
+                return T3ProbeFailure(
+                    needsIntranetVpn = false,
+                    message = "无法连接 $host：${msg.ifBlank { err.javaClass.simpleName }}"
+                )
+            }
+            return when {
+                isRefused && vpnActive -> T3ProbeFailure(
+                    needsIntranetVpn = true,
+                    message = "内网主机 $host 连接被拒绝（当前可能正连接代理 VPN，与内网 VPN 互斥）"
+                )
+                isRefused -> T3ProbeFailure(
+                    needsIntranetVpn = true,
+                    message = "内网主机 $host 连接被拒绝，请确认已开启内网 VPN 且 SSH 服务正常"
+                )
+                isReachabilityErr && vpnActive -> T3ProbeFailure(
+                    needsIntranetVpn = true,
+                    message = "内网主机 $host 暂不可达（当前可能正连接代理 VPN，需切至内网 VPN）"
+                )
+                isReachabilityErr -> T3ProbeFailure(
+                    needsIntranetVpn = true,
+                    message = "内网主机 $host 暂不可达，请先开启内网 VPN"
+                )
+                else -> T3ProbeFailure(
+                    needsIntranetVpn = true,
+                    message = "内网主机 $host 暂不可达（${msg.ifBlank { err.javaClass.simpleName }}），请检查内网 VPN"
+                )
+            }
+        }
+
         @Synchronized
         private fun publish(
             phase: TunnelPhase? = null,
             message: String? = null,
             endpointLabel: String? = null,
             activeRules: List<T3PortForwardRule>? = null,
-            logLine: String? = null
+            logLine: String? = null,
+            needsIntranetVpn: Boolean? = null,
+            vpnActiveAtFailure: Boolean? = null,
+            waitingForVpn: Boolean? = null,
+            waitingVpnLabel: String? = null
         ) {
             if (!logLine.isNullOrBlank()) {
                 val ts = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
@@ -223,7 +338,11 @@ class T3TunnelService : Service() {
                 message = message ?: snapshot.message,
                 endpointLabel = endpointLabel ?: snapshot.endpointLabel,
                 activeRules = activeRules ?: snapshot.activeRules,
-                logs = logRing.toList()
+                logs = logRing.toList(),
+                needsIntranetVpn = needsIntranetVpn ?: snapshot.needsIntranetVpn,
+                vpnActiveAtFailure = vpnActiveAtFailure ?: snapshot.vpnActiveAtFailure,
+                waitingForVpn = waitingForVpn ?: snapshot.waitingForVpn,
+                waitingVpnLabel = waitingVpnLabel ?: snapshot.waitingVpnLabel
             )
             val snap = snapshot
             for (cb in listeners) {
@@ -236,6 +355,7 @@ class T3TunnelService : Service() {
     }
 
     private val executor = Executors.newSingleThreadExecutor()
+    private val probeExecutor = Executors.newSingleThreadExecutor()
     private val scheduler = Executors.newSingleThreadScheduledExecutor()
 
     @Volatile
@@ -250,6 +370,24 @@ class T3TunnelService : Service() {
     @Volatile
     private var reconnectAttempts: Int = 0
 
+    @Volatile
+    private var autoLaunchT3OnConnected: Boolean = false
+
+    private val vpnWaitLock = Any()
+
+    @Volatile
+    private var vpnWaitCallback: ConnectivityManager.NetworkCallback? = null
+
+    @Volatile
+    private var vpnWaitPollFuture: ScheduledFuture<*>? = null
+
+    @Volatile
+    private var vpnWaitTimeoutFuture: ScheduledFuture<*>? = null
+
+    private val vpnWaitProbeInFlight = AtomicBoolean(false)
+    private val vpnWaitConnectTriggered = AtomicBoolean(false)
+    private val vpnWaitGeneration = AtomicLong(0L)
+
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
@@ -261,15 +399,26 @@ class T3TunnelService : Service() {
         when (intent?.action) {
             ACTION_STOP -> {
                 manualStopRequested = true
+                autoLaunchT3OnConnected = false
+                cancelVpnWait()
                 executor.execute {
                     disconnectInternal("已手动断开 T3 隧道")
                     stopForeground(STOP_FOREGROUND_REMOVE)
                     stopSelf()
                 }
             }
+            ACTION_WAIT_VPN -> {
+                manualStopRequested = false
+                val vpnLabel = intent.getStringExtra(EXTRA_VPN_LABEL)?.trim().orEmpty().ifEmpty { "内网 VPN" }
+                autoLaunchT3OnConnected = intent.getBooleanExtra(EXTRA_AUTO_LAUNCH_T3, true)
+                promoteForeground("等待 $vpnLabel 连通后自动建立 T3 隧道…")
+                executor.execute { beginWaitForVpnFlow(vpnLabel) }
+            }
             ACTION_START -> {
                 manualStopRequested = false
+                autoLaunchT3OnConnected = false
                 reconnectAttempts = 0
+                cancelVpnWait()
                 val existing = sshSession
                 if (existing != null && existing.isConnected && snapshot.phase == TunnelPhase.CONNECTED) {
                     promoteForeground("已连接 · ${formatPortSummary(snapshot.activeRules)}")
@@ -284,8 +433,23 @@ class T3TunnelService : Service() {
 
     override fun onDestroy() {
         manualStopRequested = true
-        disconnectInternal("T3 隧道服务已停止")
+        autoLaunchT3OnConnected = false
+        cancelVpnWait()
+        if (shouldResetSnapshotOnDestroy(snapshot.phase)) {
+            disconnectInternal("T3 隧道服务已停止")
+        } else {
+            watchdogFuture?.cancel(true)
+            watchdogFuture = null
+            reconnectFuture?.cancel(true)
+            reconnectFuture = null
+            try {
+                sshSession?.disconnect()
+            } catch (_: Throwable) {
+            }
+            sshSession = null
+        }
         executor.shutdownNow()
+        probeExecutor.shutdownNow()
         scheduler.shutdownNow()
         super.onDestroy()
     }
@@ -353,7 +517,7 @@ class T3TunnelService : Service() {
             )
             builder.addAction(0, "打开 T3", openT3Pending)
         }
-        builder.addAction(0, "断开", stopPending)
+        builder.addAction(0, if (snapshot.waitingForVpn) "取消等待" else "断开", stopPending)
         return builder.build()
     }
 
@@ -370,7 +534,172 @@ class T3TunnelService : Service() {
         }
     }
 
-    private fun disconnectInternal(reason: String, isError: Boolean = false) {
+    private fun cancelVpnWait() {
+        synchronized(vpnWaitLock) {
+            vpnWaitGeneration.incrementAndGet()
+            vpnWaitPollFuture?.cancel(true)
+            vpnWaitPollFuture = null
+            vpnWaitTimeoutFuture?.cancel(true)
+            vpnWaitTimeoutFuture = null
+            val cb = vpnWaitCallback
+            vpnWaitCallback = null
+            if (cb != null) {
+                try {
+                    getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(cb)
+                } catch (_: Throwable) {
+                }
+            }
+            vpnWaitProbeInFlight.set(false)
+        }
+    }
+
+    private fun tcpProbeReachable(host: String, port: Int, timeoutMs: Int): Throwable? {
+        return try {
+            Socket().use { sock ->
+                sock.connect(InetSocketAddress(host, port), timeoutMs)
+            }
+            null
+        } catch (e: Throwable) {
+            e
+        }
+    }
+
+    private fun beginWaitForVpnFlow(vpnLabel: String, autoStoppedFlClash: Boolean = false) {
+        if (manualStopRequested) return
+        cancelVpnWait()
+        watchdogFuture?.cancel(true)
+        watchdogFuture = null
+        reconnectFuture?.cancel(true)
+        reconnectFuture = null
+        try {
+            sshSession?.disconnect()
+        } catch (_: Throwable) {
+        }
+        sshSession = null
+
+        val cfg = ConfigStore(this).load()
+        val endpoint = resolveSshEndpoint(cfg)
+        if (endpoint == null) {
+            disconnectInternal("请先填写跳板机（或 T3 独立 SSH 主机）地址与用户名", isError = true)
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+            return
+        }
+
+        val epLabel = "${endpoint.user}@${endpoint.host}:${endpoint.port}"
+        val waitMsg = formatWaitForVpnStatus(endpoint.host, vpnLabel, autoStoppedFlClash)
+        val notifMsg = if (autoStoppedFlClash) {
+            "已关 FlClash，等待 $vpnLabel 连通后自动启动 T3…"
+        } else {
+            "等待 $vpnLabel 连通后自动启动 T3…"
+        }
+        publish(
+            phase = TunnelPhase.CONNECTING,
+            message = waitMsg,
+            endpointLabel = epLabel,
+            activeRules = emptyList(),
+            logLine = "已开启 $vpnLabel 联动监听，等待 ${endpoint.host}:${endpoint.port} 可达…",
+            needsIntranetVpn = true,
+            vpnActiveAtFailure = false,
+            waitingForVpn = true,
+            waitingVpnLabel = vpnLabel
+        )
+        updateNotification(notifMsg)
+
+        val myGen = synchronized(vpnWaitLock) {
+            vpnWaitConnectTriggered.set(false)
+            vpnWaitProbeInFlight.set(false)
+            vpnWaitGeneration.incrementAndGet()
+        }
+
+        fun triggerProbe(triggerSource: String) {
+            if (manualStopRequested || vpnWaitGeneration.get() != myGen || vpnWaitConnectTriggered.get()) return
+            if (!vpnWaitProbeInFlight.compareAndSet(false, true)) return
+            try {
+                probeExecutor.execute {
+                    try {
+                        if (manualStopRequested || vpnWaitGeneration.get() != myGen || vpnWaitConnectTriggered.get()) {
+                            return@execute
+                        }
+                        val err = tcpProbeReachable(endpoint.host, endpoint.port, VPN_WAIT_PROBE_TIMEOUT_MS)
+                        if (err == null &&
+                            !manualStopRequested &&
+                            vpnWaitGeneration.get() == myGen &&
+                            vpnWaitConnectTriggered.compareAndSet(false, true)
+                        ) {
+                            cancelVpnWait()
+                            publish(
+                                logLine = "检测到 ${endpoint.host}:${endpoint.port} 已可达（$triggerSource），自动建立 T3 隧道…",
+                                waitingForVpn = false,
+                                waitingVpnLabel = ""
+                            )
+                            executor.execute { connectFlow(isReconnect = false) }
+                        }
+                    } finally {
+                        vpnWaitProbeInFlight.set(false)
+                    }
+                }
+            } catch (_: Throwable) {
+                vpnWaitProbeInFlight.set(false)
+            }
+        }
+
+        synchronized(vpnWaitLock) {
+            if (vpnWaitGeneration.get() != myGen) return
+            try {
+                val cm = getSystemService(ConnectivityManager::class.java)
+                if (cm != null) {
+                    val req = NetworkRequest.Builder()
+                        .addTransportType(NetworkCapabilities.TRANSPORT_VPN)
+                        .build()
+                    val cb = object : ConnectivityManager.NetworkCallback() {
+                        override fun onAvailable(network: Network) {
+                            triggerProbe("VPN 上线")
+                        }
+
+                        override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+                            triggerProbe("VPN 路由就绪")
+                        }
+                    }
+                    cm.registerNetworkCallback(req, cb)
+                    vpnWaitCallback = cb
+                }
+            } catch (_: Throwable) {
+            }
+
+            vpnWaitPollFuture = scheduler.scheduleWithFixedDelay(
+                { triggerProbe("定时探测") },
+                VPN_WAIT_POLL_INTERVAL_SEC,
+                VPN_WAIT_POLL_INTERVAL_SEC,
+                TimeUnit.SECONDS
+            )
+            vpnWaitTimeoutFuture = scheduler.schedule(
+                {
+                    if (!manualStopRequested && vpnWaitGeneration.get() == myGen && !vpnWaitConnectTriggered.get()) {
+                        autoLaunchT3OnConnected = false
+                        cancelVpnWait()
+                        disconnectInternal(
+                            reason = "等待 $vpnLabel 超时，请确认内网 VPN 已连接后重试",
+                            isError = true,
+                            needsIntranetVpn = true,
+                            vpnActiveAtFailure = FlClashAutoStarter.isVpnActive(this)
+                        )
+                        stopForeground(STOP_FOREGROUND_REMOVE)
+                        stopSelf()
+                    }
+                },
+                VPN_WAIT_TIMEOUT_SEC,
+                TimeUnit.SECONDS
+            )
+        }
+    }
+
+    private fun disconnectInternal(
+        reason: String,
+        isError: Boolean = false,
+        needsIntranetVpn: Boolean = false,
+        vpnActiveAtFailure: Boolean = false
+    ) {
         watchdogFuture?.cancel(true)
         watchdogFuture = null
         reconnectFuture?.cancel(true)
@@ -384,12 +713,17 @@ class T3TunnelService : Service() {
             phase = if (isError) TunnelPhase.ERROR else TunnelPhase.DISCONNECTED,
             message = reason,
             activeRules = emptyList(),
-            logLine = reason
+            logLine = reason,
+            needsIntranetVpn = needsIntranetVpn,
+            vpnActiveAtFailure = vpnActiveAtFailure,
+            waitingForVpn = false,
+            waitingVpnLabel = ""
         )
     }
 
     private fun connectFlow(isReconnect: Boolean) {
         if (manualStopRequested) return
+        cancelVpnWait()
         watchdogFuture?.cancel(true)
         watchdogFuture = null
         reconnectFuture?.cancel(true)
@@ -434,9 +768,59 @@ class T3TunnelService : Service() {
             message = connectingMsg,
             endpointLabel = epLabel,
             activeRules = emptyList(),
-            logLine = "${if (isReconnect) "自动重连" else "启动 T3 隧道"} (${endpoint.sourceLabel}) -> $epLabel"
+            logLine = "${if (isReconnect) "自动重连" else "启动 T3 隧道"} (${endpoint.sourceLabel}) -> $epLabel",
+            needsIntranetVpn = false,
+            vpnActiveAtFailure = false,
+            waitingForVpn = false,
+            waitingVpnLabel = ""
         )
         updateNotification(connectingMsg)
+
+        if (!isReconnect && VpnHelper.isPrivateOrIntranetHost(endpoint.host)) {
+            var probeErr = tcpProbeReachable(endpoint.host, endpoint.port, INTRANET_PROBE_TIMEOUT_MS)
+            if (manualStopRequested) return
+            if (probeErr != null) {
+                var stoppedFlClash = false
+                if (FlClashAutoStarter.isVpnActive(this) && FlClashAutoStarter.isFlClashInstalled(this)) {
+                    val stopMsg = "内网暂不可达，正在自动关闭 FlClash…"
+                    publish(
+                        phase = TunnelPhase.CONNECTING,
+                        message = stopMsg,
+                        logLine = "检测到代理 VPN 占用，自动静默关闭 FlClash"
+                    )
+                    updateNotification(stopMsg)
+                    stoppedFlClash = FlClashAutoStarter.stopSilentlyAndWaitDown(this, maxWaitMs = 2_000L)
+                    if (manualStopRequested) return
+                    if (stoppedFlClash) {
+                        publish(logLine = "FlClash 已静默关闭，重新探测 ${endpoint.host}:${endpoint.port}…")
+                        probeErr = tcpProbeReachable(endpoint.host, endpoint.port, VPN_WAIT_PROBE_TIMEOUT_MS)
+                        if (manualStopRequested) return
+                    }
+                }
+                if (probeErr != null) {
+                    val vpnActive = FlClashAutoStarter.isVpnActive(this)
+                    val failure = classifyIntranetProbeFailure(endpoint.host, probeErr, vpnActive)
+                    val allowAutoWait = !cfg.t3VpnPackage.equals(VpnHelper.VPN_PREF_NONE, ignoreCase = true)
+                    if (failure.needsIntranetVpn && allowAutoWait) {
+                        val preferredVpn = VpnHelper.resolvePreferredIntranetVpn(this, cfg.t3VpnPackage, endpoint.host)
+                        val vpnLabel = preferredVpn?.label ?: "内网 VPN"
+                        autoLaunchT3OnConnected = true
+                        beginWaitForVpnFlow(vpnLabel = vpnLabel, autoStoppedFlClash = stoppedFlClash)
+                        return
+                    }
+                    autoLaunchT3OnConnected = false
+                    disconnectInternal(
+                        reason = failure.message,
+                        isError = true,
+                        needsIntranetVpn = failure.needsIntranetVpn,
+                        vpnActiveAtFailure = vpnActive
+                    )
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf()
+                    return
+                }
+            }
+        }
 
         try {
             KeyGenUtil.ensureBouncyCastleAndJsch()
@@ -479,6 +863,8 @@ class T3TunnelService : Service() {
             }
 
             reconnectAttempts = 0
+            val shouldAutoLaunch = autoLaunchT3OnConnected
+            autoLaunchT3OnConnected = false
             val summary = formatPortSummary(rules)
             val connectedMsg = "已连接 · $summary"
             publish(
@@ -486,10 +872,18 @@ class T3TunnelService : Service() {
                 message = connectedMsg,
                 endpointLabel = epLabel,
                 activeRules = rules,
-                logLine = "T3 隧道已连通（${rules.size} 条转发）"
+                logLine = "T3 隧道已连通（${rules.size} 条转发）",
+                needsIntranetVpn = false,
+                vpnActiveAtFailure = false,
+                waitingForVpn = false,
+                waitingVpnLabel = ""
             )
-            updateNotification(connectedMsg)
+            updateNotification(if (shouldAutoLaunch) "$connectedMsg（点击打开 T3）" else connectedMsg)
             startWatchdog()
+            if (shouldAutoLaunch) {
+                val launched = launchT3App(this)
+                publish(logLine = if (launched) "内网已连通，已自动拉起 T3 Code" else "内网已连通，请点通知栏打开 T3 Code")
+            }
         } catch (e: Throwable) {
             try { sshSession?.disconnect() } catch (_: Throwable) {}
             sshSession = null
@@ -498,7 +892,29 @@ class T3TunnelService : Service() {
             if (isReconnect) {
                 scheduleReconnect("重连失败：$errMsg")
             } else {
-                disconnectInternal("T3 隧道连接失败：$errMsg", isError = true)
+                autoLaunchT3OnConnected = false
+                val vpnActive = FlClashAutoStarter.isVpnActive(this)
+                val isPrivate = VpnHelper.isPrivateOrIntranetHost(endpoint.host)
+                val looksUnreachable = isPrivate && (
+                    e is SocketTimeoutException ||
+                        e is NoRouteToHostException ||
+                        e is UnknownHostException ||
+                        errMsg.contains("timed out", ignoreCase = true) ||
+                        errMsg.contains("timeout", ignoreCase = true) ||
+                        errMsg.contains("unreachable", ignoreCase = true) ||
+                        errMsg.contains("no route", ignoreCase = true)
+                    )
+                val reason = if (looksUnreachable) {
+                    classifyIntranetProbeFailure(endpoint.host, e, vpnActive).message
+                } else {
+                    "T3 隧道连接失败：$errMsg"
+                }
+                disconnectInternal(
+                    reason = reason,
+                    isError = true,
+                    needsIntranetVpn = looksUnreachable,
+                    vpnActiveAtFailure = vpnActive
+                )
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
             }

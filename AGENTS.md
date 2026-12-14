@@ -69,7 +69,8 @@ hakimi-remote/
             │       ├── KeyGenUtil.kt                    # BouncyCastle Ed25519 密钥生成与 JSch 算法覆盖
             │       ├── AppUpdater.kt                    # 零 api.github.com 限流的 GitHub Releases 检测、SHA-256 校验与安装
             │       ├── SshTunnelService.kt              # 前台保活服务、双跳 SSH、网关自动同步与探活
-            │       ├── T3TunnelService.kt               # 可选的独立 T3 Code SSH 端口转发前台服务（不依赖 Termux）
+            │       ├── VpnHelper.kt                     # 通用私网/内网主机识别与 Android VpnService 动态发现
+            │       ├── T3TunnelService.kt               # 可选的独立 T3 Code SSH 端口转发前台服务（不依赖 Termux，含内网探活与 VPN 联动）
             │       ├── T3LauncherActivity.kt            # 轻量透明快捷启动器与桌面固定快捷方式封装
             │       ├── MainActivity.kt                  # 主配置界面、更新横幅与状态日志
             │       └── WebWorkspaceActivity.kt          # WebView 容器、缩放视口预设、文件选择与 Insets 适配
@@ -135,4 +136,5 @@ adb shell cat /proc/net/unix | grep webview_devtools_remote
    - **UI 低存在感**：并非所有用户都使用 T3 Code，入口必须收在主界面底部「更多工具」的紧凑单行设置项内，绝不占用首屏高权重卡片位；重度用户通过「固定到桌面」创建轻量 `ShortcutManagerCompat` 快捷方式直达 `T3LauncherActivity`。
    - **零个人化硬编码**：`ConfigStore.DEFAULT_T3_FORWARDS` 必须保持通用单机默认值 `"3773:3773"`，禁止在代码、资源、测试或文档中写入任何个人多机端口默认值或真实内网 IP/账号；`t3SshHost`/`t3SshUser` 留空时按「独立覆盖 → `jumpHost` → `targetHost`」顺序回退复用已有 SSH 配置。
    - **彻底隔离与零 Termux 依赖**：`T3TunnelService` 使用独立前台服务与通知 ID（`18082`）、仅绑定 `127.0.0.1` 回环端口、不持有全局 Termux wake-lock，开关与 `SshTunnelService`（远程/本机模式）完全互不干扰。
+   - **代理与内网 VPN 防互斥约束**：`FlClashAutoStarter` 仅在平板本机模式（`MODE_LOCAL`）与本机引擎管家生效，绝不在打开主界面 `MainActivity.onCreate()`、远程 SSH 模式或 T3 隧道时自动抢占 Android 唯一 `VpnService` 槽位；当 `T3TunnelService` 探测到私网/内网主机不可达时，若当前代理 VPN（FlClash）占用槽位则先静默调用 `com.follow.clash.action.STOP` 关闭并复探，随后自动进入内网 VPN 联动等待态（支持用户直接下拉系统控制中心点内网 VPN 快捷开关零跳页续连，或经 `VpnHelper` 零厂商硬编码动态发现并一键打开已安装的内网 VPN），并在 `ConnectivityManager.NetworkCallback` 探测到内网连通后自动建隧道拉起 T3 Code。
    - **AI Agent 协助其他用户配置指引**：协助新用户（尤其是禁用 `cloudflared`、需经中转机/Devbox 对接 1~2 台电脑的企业内网用户）配置时，参照 `README.md` 的「T3 Code 独立 SSH 隧道」6 步流程：确认中转机 `PubkeyAuthentication yes` 并授权电脑与手机公钥；规避同一台电脑 `t3 service` 与桌面端共享默认 `T3CODE_HOME` 互斥，必要时在 `launchd` plist 补齐本地代理环境变量；在每台目标电脑配置 `launchd`/`systemd` 常驻反向隧道 `ssh -N -R 127.0.0.1:<REMOTE_PORT>:127.0.0.1:3773`（仅绑定 loopback）；最后在移动端配置 `t3Forwards`（如单机中转 `3773:13773` 或双机 `3773:13773,3774:13774`）并在 T3 Code App 中配对 `http://127.0.0.1:3773`、`http://127.0.0.1:3774`（如需另一台 Mac 也连第二台电脑，额外补一条 `ssh -L 127.0.0.1:3774:127.0.0.1:13774` 即可）。

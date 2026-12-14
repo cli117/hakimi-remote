@@ -542,16 +542,6 @@ class SshTunnelService : Service() {
     private fun connectFlow() {
         disconnectInternal("正在重置旧连接…")
         val cfg = ConfigStore(this).load()
-        if (cfg.autoStartFlClash && !FlClashAutoStarter.isVpnActive(this) && FlClashAutoStarter.isFlClashInstalled(this)) {
-            publish(
-                phase = TunnelPhase.CONNECTING,
-                connectionMode = cfg.connectionMode,
-                message = "检测到未开启代理，正在自动打开 FlClash…",
-                logLine = "自动触发 FlClash (com.follow.clash.action.START)"
-            )
-            val ready = FlClashAutoStarter.ensureStartedAndWaitReady(this, maxWaitMs = 4_500L)
-            publish(logLine = if (ready) "FlClash VPN 代理已就绪" else "已触发 FlClash，继续建立连接…")
-        }
         if (cfg.isLocalMode()) {
             connectLocalModeFlow(cfg)
             return
@@ -710,6 +700,20 @@ class SshTunnelService : Service() {
     }
 
     private fun connectLocalModeFlow(cfg: TunnelConfig) {
+        if (cfg.autoStartFlClash && !FlClashAutoStarter.isVpnActive(this) && FlClashAutoStarter.isFlClashInstalled(this)) {
+            publish(
+                phase = TunnelPhase.CONNECTING,
+                connectionMode = ConfigStore.MODE_LOCAL,
+                message = "检测到未开启代理，正在自动打开 FlClash…",
+                logLine = "本机模式自动触发 FlClash (com.follow.clash.action.START)"
+            )
+            val ready = FlClashAutoStarter.ensureStartedAndWaitReady(
+                this,
+                maxWaitMs = 4_500L,
+                modeOverride = ConfigStore.MODE_LOCAL
+            )
+            publish(logLine = if (ready) "FlClash VPN 代理已就绪" else "已触发 FlClash，继续建立连接…")
+        }
         val port = cfg.localGatewayPort.coerceIn(1, 65535)
         val workspaceDir = cfg.localWorkspaceDir.ifBlank { ConfigStore.DEFAULT_LOCAL_WORKSPACE }
         publish(

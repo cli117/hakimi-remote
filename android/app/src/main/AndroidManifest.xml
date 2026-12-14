@@ -19,6 +19,13 @@
         <package android:name="com.termux" />
         <package android:name="com.follow.clash" />
         <package android:name="com.t3tools.t3code" />
+        <intent>
+            <action android:name="android.net.VpnService" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
     </queries>
 
     <application
@@ -50,7 +57,6 @@
             android:exported="true"
             android:label="@string/shortcut_t3_short"
             android:launchMode="singleTop"
-            android:noHistory="true"
             android:taskAffinity=""
             android:theme="@style/Theme.HakimiAssistOverlay">
             <intent-filter>

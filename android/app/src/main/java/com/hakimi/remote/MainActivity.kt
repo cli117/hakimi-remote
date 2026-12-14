@@ -103,8 +103,10 @@ class MainActivity : AppCompatActivity() {
     private var t3Dialog: AlertDialog? = null
     private var t3DialogStatusView: TextView? = null
     private var t3DialogLogView: TextView? = null
+    private var t3DialogVpnBtn: MaterialButton? = null
     private var t3DialogLaunchBtn: MaterialButton? = null
     private var t3DialogStopBtn: MaterialButton? = null
+    private var t3DialogPendingVpnApp: VpnAppInfo? = null
 
     private val tunnelListener: (TunnelSnapshot) -> Unit = { snap ->
         runOnUiThread { renderSnapshot(snap) }
@@ -350,7 +352,9 @@ class MainActivity : AppCompatActivity() {
 
         btnConnect.setOnClickListener {
             stayOnConfig = false
-            FlClashAutoStarter.ensureStartedAsync(this)
+            if (selectedMode == ConfigStore.MODE_LOCAL) {
+                FlClashAutoStarter.ensureStartedAsync(this, modeOverride = ConfigStore.MODE_LOCAL)
+            }
             val curSnap = SshTunnelService.snapshot
             if (curSnap.phase == TunnelPhase.CONNECTED &&
                 curSnap.connectionMode == selectedMode &&
@@ -380,7 +384,6 @@ class MainActivity : AppCompatActivity() {
         pendingLauncherMainReentry = false
         val initialCfg = store.load()
         populateForm(initialCfg)
-        FlClashAutoStarter.ensureStartedAsync(this)
         runSilentStartupUpdateCheck()
     }
 
@@ -1094,9 +1097,9 @@ class MainActivity : AppCompatActivity() {
         swAutoStartFlClash.isChecked = cfg.autoStartFlClash
         val installed = FlClashAutoStarter.isFlClashInstalled(this)
         tvAutoFlClashSub.text = if (installed) {
-            "对「嘿 Gemini」、侧滑管家、打开主界面均生效"
+            "仅平板本机模式与本机管家生效（不干扰远程 SSH 与 T3 隧道）"
         } else {
-            "未检测到 FlClash（安装后将自动生效）"
+            "未检测到 FlClash（安装后将仅对本机模式生效）"
         }
     }
 
@@ -1471,6 +1474,50 @@ class MainActivity : AppCompatActivity() {
         }
         root.addView(tvLogBox)
 
+        val btnOpenVpn = MaterialButton(this, null, com.google.android.material.R.attr.materialButtonStyle).apply {
+            text = "打开内网 VPN 并自动连接"
+            textSize = 14f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+            backgroundTintList = ColorStateList.valueOf(ContextCompat.getColor(this@MainActivity, R.color.apple_orange))
+            cornerRadius = (12f * d).toInt()
+            insetTop = 0
+            insetBottom = 0
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                (44f * d).toInt()
+            ).apply { bottomMargin = (8f * d).toInt() }
+            setOnClickListener {
+                val vpnApp = t3DialogPendingVpnApp ?: return@setOnClickListener
+                requestNotificationPermissionIfNeeded()
+                autoLaunchT3OnConnect = false
+                if (FlClashAutoStarter.isVpnActive(this@MainActivity)) {
+                    FlClashAutoStarter.stopSilentlyAsync(this@MainActivity)
+                }
+                if (!T3TunnelService.snapshot.waitingForVpn) {
+                    T3TunnelService.startWaitingForVpn(
+                        context = this@MainActivity,
+                        vpnLabel = vpnApp.label,
+                        autoLaunchT3 = true
+                    )
+                }
+                val ok = VpnHelper.launchVpnApp(this@MainActivity, vpnApp.packageName)
+                if (!ok) {
+                    T3TunnelService.stopTunnel(this@MainActivity)
+                    Toast.makeText(this@MainActivity, "无法打开 ${vpnApp.label}", Toast.LENGTH_LONG).show()
+                    return@setOnClickListener
+                }
+                t3Dialog?.dismiss()
+                Toast.makeText(
+                    this@MainActivity,
+                    "请在 ${vpnApp.label} 中连接内网，连通后将自动建立 T3 隧道",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        }
+        root.addView(btnOpenVpn)
+
         val actionRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             layoutParams = LinearLayout.LayoutParams(
@@ -1564,6 +1611,7 @@ class MainActivity : AppCompatActivity() {
 
         t3DialogStatusView = tvStatus
         t3DialogLogView = tvLogBox
+        t3DialogVpnBtn = btnOpenVpn
         t3DialogLaunchBtn = btnLaunch
         t3DialogStopBtn = btnStop
 
@@ -1576,8 +1624,10 @@ class MainActivity : AppCompatActivity() {
             t3Dialog = null
             t3DialogStatusView = null
             t3DialogLogView = null
+            t3DialogVpnBtn = null
             t3DialogLaunchBtn = null
             t3DialogStopBtn = null
+            t3DialogPendingVpnApp = null
         }
         t3Dialog = dlg
         dlg.show()
@@ -1607,13 +1657,14 @@ class MainActivity : AppCompatActivity() {
             TunnelPhase.CONNECTED -> snap.message.ifBlank { "已连接" }
             TunnelPhase.ERROR -> snap.message.ifBlank { "连接失败" }
         }
-        tvT3State.text = stateText
+        tvT3State.text = stateText.lineSequence().firstOrNull().orEmpty()
 
-        tvT3RowAction.text = when (snap.phase) {
-            TunnelPhase.CONNECTED -> "已连 ›"
-            TunnelPhase.CONNECTING -> "连接中 ›"
-            TunnelPhase.ERROR -> "异常 ›"
-            TunnelPhase.DISCONNECTED -> "管理 ›"
+        tvT3RowAction.text = when {
+            snap.phase == TunnelPhase.CONNECTED -> "已连 ›"
+            snap.waitingForVpn -> "等 VPN ›"
+            snap.phase == TunnelPhase.CONNECTING -> "连接中 ›"
+            snap.phase == TunnelPhase.ERROR -> "异常 ›"
+            else -> "管理 ›"
         }
         tvT3RowAction.setTextColor(
             ContextCompat.getColor(
@@ -1639,10 +1690,27 @@ class MainActivity : AppCompatActivity() {
             visibility = if (hasLogs) View.VISIBLE else View.GONE
             if (hasLogs) text = snap.logs.takeLast(6).joinToString("\n")
         }
+        val suggestedVpn = if (
+            endpoint != null &&
+            (snap.waitingForVpn || (snap.phase == TunnelPhase.ERROR && snap.needsIntranetVpn))
+        ) {
+            VpnHelper.resolvePreferredIntranetVpn(this, cfg.t3VpnPackage, endpoint.host)
+        } else {
+            null
+        }
+        t3DialogPendingVpnApp = suggestedVpn
+        t3DialogVpnBtn?.apply {
+            if (suggestedVpn != null) {
+                visibility = View.VISIBLE
+                text = "打开${suggestedVpn.label}（连通后自动进 T3）"
+            } else {
+                visibility = View.GONE
+            }
+        }
         when (snap.phase) {
             TunnelPhase.CONNECTED -> {
                 t3DialogLaunchBtn?.apply { isEnabled = true; text = "打开 T3" }
-                t3DialogStopBtn?.visibility = View.VISIBLE
+                t3DialogStopBtn?.apply { visibility = View.VISIBLE; text = "断开" }
                 if (autoLaunchT3OnConnect) {
                     autoLaunchT3OnConnect = false
                     t3Dialog?.dismiss()
@@ -1650,11 +1718,19 @@ class MainActivity : AppCompatActivity() {
                 }
             }
             TunnelPhase.CONNECTING -> {
-                t3DialogLaunchBtn?.apply { isEnabled = false; text = "连接中…" }
-                t3DialogStopBtn?.visibility = View.VISIBLE
+                if (snap.waitingForVpn) {
+                    t3DialogLaunchBtn?.apply { isEnabled = true; text = "立即重试" }
+                    t3DialogStopBtn?.apply { visibility = View.VISIBLE; text = "取消等待" }
+                } else {
+                    t3DialogLaunchBtn?.apply { isEnabled = false; text = "连接中…" }
+                    t3DialogStopBtn?.apply { visibility = View.VISIBLE; text = "断开" }
+                }
             }
             else -> {
-                t3DialogLaunchBtn?.apply { isEnabled = true; text = "启动 T3" }
+                t3DialogLaunchBtn?.apply {
+                    isEnabled = true
+                    text = if (snap.phase == TunnelPhase.ERROR) "重试启动 T3" else "启动 T3"
+                }
                 t3DialogStopBtn?.visibility = View.GONE
                 if (snap.phase == TunnelPhase.ERROR) {
                     autoLaunchT3OnConnect = false
@@ -1666,10 +1742,12 @@ class MainActivity : AppCompatActivity() {
     private fun showT3ConfigDialog() {
         val cfg = store.load()
         val d = resources.displayMetrics.density
+        val scroll = android.widget.ScrollView(this)
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding((22f * d).toInt(), (14f * d).toInt(), (22f * d).toInt(), (4f * d).toInt())
         }
+        scroll.addView(container)
         val endpoint = T3TunnelService.resolveSshEndpoint(cfg)
         val tvHint = TextView(this).apply {
             text = if (endpoint != null) {
@@ -1725,9 +1803,70 @@ class MainActivity : AppCompatActivity() {
             cfg.t3SshUser
         )
 
+        val discoveredVpns = VpnHelper.discoverIntranetVpnApps(this)
+        var selectedVpnPkg = cfg.t3VpnPackage
+
+        fun formatVpnSelectionLabel(pkg: String): String {
+            if (pkg.equals(VpnHelper.VPN_PREF_NONE, ignoreCase = true)) return "不联动（仅手动连接）"
+            if (pkg.isBlank()) {
+                val targetHost = etHost.text?.toString()?.trim().orEmpty().ifEmpty { endpoint?.host.orEmpty() }
+                val autoApp = VpnHelper.resolvePreferredIntranetVpn(discoveredVpns, VpnHelper.VPN_PREF_AUTO, targetHost)
+                return if (autoApp != null) "自动识别（当前：${autoApp.label}）" else "自动识别（未检测到其他 VPN）"
+            }
+            val matched = discoveredVpns.firstOrNull { it.packageName == pkg }
+            return matched?.label ?: pkg
+        }
+
+        container.addView(TextView(this).apply {
+            text = "前置内网 VPN（内网不可达时一键跳转并自动续连）"
+            textSize = 12.5f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.apple_label))
+            setPadding(0, (10f * d).toInt(), 0, (4f * d).toInt())
+        })
+        val btnVpnPicker = MaterialButton(this, null, com.google.android.material.R.attr.materialButtonStyle).apply {
+            text = formatVpnSelectionLabel(selectedVpnPkg)
+            textSize = 13f
+            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.apple_label))
+            backgroundTintList = ColorStateList.valueOf(ContextCompat.getColor(this@MainActivity, R.color.apple_surface_subtle))
+            cornerRadius = (10f * d).toInt()
+            insetTop = 0
+            insetBottom = 0
+            gravity = Gravity.START or Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                (40f * d).toInt()
+            )
+            setOnClickListener {
+                val labels = mutableListOf<String>()
+                val values = mutableListOf<String>()
+                val curHost = etHost.text?.toString()?.trim().orEmpty().ifEmpty { endpoint?.host.orEmpty() }
+                val autoApp = VpnHelper.resolvePreferredIntranetVpn(discoveredVpns, VpnHelper.VPN_PREF_AUTO, curHost)
+                labels.add(if (autoApp != null) "自动识别（${autoApp.label}）" else "自动识别")
+                values.add(VpnHelper.VPN_PREF_AUTO)
+                for (app in discoveredVpns) {
+                    labels.add("${app.label}（${app.packageName}）")
+                    values.add(app.packageName)
+                }
+                labels.add("不联动（仅手动连接）")
+                values.add(VpnHelper.VPN_PREF_NONE)
+                val checkedIdx = values.indexOfFirst { it.equals(selectedVpnPkg, ignoreCase = true) }.coerceAtLeast(0)
+                AlertDialog.Builder(this@MainActivity)
+                    .setTitle("选择 T3 前置内网 VPN")
+                    .setSingleChoiceItems(labels.toTypedArray(), checkedIdx) { dialog, which ->
+                        selectedVpnPkg = values[which]
+                        this.text = formatVpnSelectionLabel(selectedVpnPkg)
+                        dialog.dismiss()
+                    }
+                    .setNegativeButton("取消", null)
+                    .show()
+            }
+        }
+        container.addView(btnVpnPicker)
+
         AlertDialog.Builder(this)
             .setTitle("T3 Code 隧道配置")
-            .setView(container)
+            .setView(scroll)
             .setPositiveButton("保存") { _, _ ->
                 val rawFw = etForwards.text.toString().trim().ifEmpty { ConfigStore.DEFAULT_T3_FORWARDS }
                 try {
@@ -1738,7 +1877,8 @@ class MainActivity : AppCompatActivity() {
                         forwards = normFw,
                         sshHost = etHost.text.toString().trim(),
                         sshPort = portVal,
-                        sshUser = etUser.text.toString().trim()
+                        sshUser = etUser.text.toString().trim(),
+                        vpnPackage = selectedVpnPkg
                     )
                     renderT3Snapshot(T3TunnelService.snapshot)
                     val tip = if (T3TunnelService.snapshot.phase == TunnelPhase.CONNECTED) {

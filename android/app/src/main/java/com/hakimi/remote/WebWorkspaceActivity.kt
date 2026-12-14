@@ -464,8 +464,17 @@ class WebWorkspaceActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         WorkspaceNavPolicy.markWorkspaceForeground()
-        applySystemBarMode(store.load().hideStatusBar)
-        FlClashAutoStarter.ensureStartedAsync(this)
+        val cfg = store.load()
+        applySystemBarMode(cfg.hideStatusBar)
+        val snap = SshTunnelService.snapshot
+        val activeMode = FlClashAutoStarter.resolveEffectiveMode(
+            configuredMode = cfg.connectionMode,
+            activeTunnelPhase = snap.phase,
+            activeTunnelMode = snap.connectionMode
+        )
+        if (activeMode == ConfigStore.MODE_LOCAL) {
+            FlClashAutoStarter.ensureStartedAsync(this, modeOverride = activeMode)
+        }
         AppUpdater.resumePendingInstallIfPermitted(this)
         ensureTunnelAliveOnResume()
     }

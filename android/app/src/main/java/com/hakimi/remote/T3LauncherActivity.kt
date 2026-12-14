@@ -2,6 +2,7 @@ package com.hakimi.remote
 
 import android.content.Context
 import android.content.Intent
+import android.content.res.ColorStateList
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
@@ -51,9 +52,11 @@ class T3LauncherActivity : AppCompatActivity() {
     private lateinit var progressBar: ProgressBar
     private lateinit var btnPrimary: MaterialButton
     private lateinit var btnSecondary: MaterialButton
+    private lateinit var tvConfigLink: TextView
 
     private var launchedT3 = false
     private var startedByThisLaunch = false
+    private var pendingVpnApp: VpnAppInfo? = null
 
     private val t3Listener: (T3TunnelSnapshot) -> Unit = { snap ->
         runOnUiThread { handleSnapshot(snap) }
@@ -74,9 +77,33 @@ class T3LauncherActivity : AppCompatActivity() {
         T3TunnelService.startTunnel(this)
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        val snap = T3TunnelService.snapshot
+        if (snap.phase == TunnelPhase.CONNECTED) {
+            launchT3AndFinish()
+            return
+        }
+        if (snap.phase != TunnelPhase.CONNECTING || snap.waitingForVpn) {
+            startedByThisLaunch = true
+            T3TunnelService.startTunnel(this)
+        }
+    }
+
     override fun onDestroy() {
         T3TunnelService.removeListener(t3Listener)
         super.onDestroy()
+    }
+
+    private fun openMainConfig() {
+        startActivity(
+            Intent(this, MainActivity::class.java).apply {
+                putExtra(MainActivity.EXTRA_STAY_ON_CONFIG, true)
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            }
+        )
+        finish()
     }
 
     private fun buildOverlayUi() {
@@ -142,7 +169,7 @@ class T3LauncherActivity : AppCompatActivity() {
             text = "取消"
             textSize = 13.5f
             setTextColor(labelColor)
-            setBackgroundColor(subtleColor)
+            backgroundTintList = ColorStateList.valueOf(subtleColor)
             cornerRadius = (12f * d).toInt()
             insetTop = 0
             insetBottom = 0
@@ -161,7 +188,7 @@ class T3LauncherActivity : AppCompatActivity() {
             text = "打开配置"
             textSize = 13.5f
             setTextColor(0xFFFFFFFF.toInt())
-            setBackgroundColor(blueColor)
+            backgroundTintList = ColorStateList.valueOf(blueColor)
             cornerRadius = (12f * d).toInt()
             insetTop = 0
             insetBottom = 0
@@ -173,18 +200,49 @@ class T3LauncherActivity : AppCompatActivity() {
                 marginStart = (10f * d).toInt()
             }
             setOnClickListener {
-                startActivity(
-                    Intent(this@T3LauncherActivity, MainActivity::class.java).apply {
-                        putExtra(MainActivity.EXTRA_STAY_ON_CONFIG, true)
-                        flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                val vpnApp = pendingVpnApp
+                if (vpnApp != null) {
+                    if (FlClashAutoStarter.isVpnActive(this@T3LauncherActivity)) {
+                        FlClashAutoStarter.stopSilentlyAsync(this@T3LauncherActivity)
                     }
-                )
-                finish()
+                    if (!T3TunnelService.snapshot.waitingForVpn) {
+                        T3TunnelService.startWaitingForVpn(
+                            context = this@T3LauncherActivity,
+                            vpnLabel = vpnApp.label,
+                            autoLaunchT3 = true
+                        )
+                    }
+                    val ok = VpnHelper.launchVpnApp(this@T3LauncherActivity, vpnApp.packageName)
+                    if (!ok) {
+                        T3TunnelService.stopTunnel(this@T3LauncherActivity)
+                        Toast.makeText(this@T3LauncherActivity, "无法打开 ${vpnApp.label}", Toast.LENGTH_LONG).show()
+                        return@setOnClickListener
+                    }
+                    Toast.makeText(
+                        this@T3LauncherActivity,
+                        "请在 ${vpnApp.label} 中连接内网，连通后将自动启动 T3",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    finish()
+                } else {
+                    openMainConfig()
+                }
             }
         }
         btnRow.addView(btnSecondary)
         btnRow.addView(btnPrimary)
         card.addView(btnRow)
+
+        tvConfigLink = TextView(this).apply {
+            text = "修改 T3 隧道与前置 VPN 配置"
+            textSize = 12.5f
+            setTextColor(blueColor)
+            gravity = Gravity.END
+            visibility = View.GONE
+            setPadding(0, (12f * d).toInt(), (2f * d).toInt(), 0)
+            setOnClickListener { openMainConfig() }
+        }
+        card.addView(tvConfigLink)
 
         root.addView(card)
         setContentView(root)
@@ -199,13 +257,50 @@ class T3LauncherActivity : AppCompatActivity() {
             TunnelPhase.CONNECTING -> {
                 progressBar.visibility = View.VISIBLE
                 tvStatus.text = snap.message.ifBlank { "正在建立 SSH 隧道…" }
-                btnPrimary.visibility = View.GONE
+                if (snap.waitingForVpn) {
+                    val cfg = ConfigStore(this).load()
+                    val endpoint = T3TunnelService.resolveSshEndpoint(cfg)
+                    val vpnApp = if (endpoint != null) {
+                        VpnHelper.resolvePreferredIntranetVpn(this, cfg.t3VpnPackage, endpoint.host)
+                    } else {
+                        null
+                    }
+                    pendingVpnApp = vpnApp
+                    if (vpnApp != null) {
+                        btnPrimary.text = "打开${vpnApp.label}"
+                        btnPrimary.visibility = View.VISIBLE
+                        tvConfigLink.visibility = View.VISIBLE
+                    } else {
+                        btnPrimary.visibility = View.GONE
+                        tvConfigLink.visibility = View.VISIBLE
+                    }
+                } else {
+                    pendingVpnApp = null
+                    btnPrimary.visibility = View.GONE
+                    tvConfigLink.visibility = View.GONE
+                }
                 btnSecondary.text = "取消"
             }
             TunnelPhase.ERROR -> {
                 progressBar.visibility = View.GONE
                 tvStatus.text = snap.message.ifBlank { "T3 隧道连接失败" }
-                btnPrimary.visibility = View.VISIBLE
+                val cfg = ConfigStore(this).load()
+                val endpoint = T3TunnelService.resolveSshEndpoint(cfg)
+                val vpnApp = if (snap.needsIntranetVpn && endpoint != null) {
+                    VpnHelper.resolvePreferredIntranetVpn(this, cfg.t3VpnPackage, endpoint.host)
+                } else {
+                    null
+                }
+                pendingVpnApp = vpnApp
+                if (vpnApp != null) {
+                    btnPrimary.text = "打开${vpnApp.label}"
+                    btnPrimary.visibility = View.VISIBLE
+                    tvConfigLink.visibility = View.VISIBLE
+                } else {
+                    btnPrimary.text = "打开配置"
+                    btnPrimary.visibility = View.VISIBLE
+                    tvConfigLink.visibility = View.GONE
+                }
                 btnSecondary.text = "关闭"
             }
             TunnelPhase.DISCONNECTED -> {

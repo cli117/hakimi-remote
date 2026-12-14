@@ -41,6 +41,7 @@ data class TunnelConfig(
     val t3SshHost: String = "",
     val t3SshPort: Int = 0,
     val t3SshUser: String = "",
+    val t3VpnPackage: String = VpnHelper.VPN_PREF_AUTO,
     val updateRepo: String = BuildConfig.DEFAULT_UPDATE_REPO
 ) {
     fun isLocalMode(): Boolean = connectionMode == ConfigStore.MODE_LOCAL
@@ -119,6 +120,7 @@ class ConfigStore(context: Context) {
         t3SshHost = prefs.getString("t3SshHost", "")?.trim() ?: "",
         t3SshPort = prefs.getInt("t3SshPort", 0).let { if (it in 1..65535) it else 0 },
         t3SshUser = prefs.getString("t3SshUser", "")?.trim() ?: "",
+        t3VpnPackage = prefs.getString("t3VpnPackage", VpnHelper.VPN_PREF_AUTO)?.trim() ?: VpnHelper.VPN_PREF_AUTO,
         updateRepo = prefs.getString("updateRepo", BuildConfig.DEFAULT_UPDATE_REPO)
             ?.trim()
             .takeUnless { it.isNullOrEmpty() }
@@ -198,6 +200,7 @@ class ConfigStore(context: Context) {
             .putString("t3SshHost", cfg.t3SshHost.trim())
             .putInt("t3SshPort", if (cfg.t3SshPort in 1..65535) cfg.t3SshPort else 0)
             .putString("t3SshUser", cfg.t3SshUser.trim())
+            .putString("t3VpnPackage", cfg.t3VpnPackage.trim())
             .putString("updateRepo", cfg.updateRepo.trim().ifEmpty { BuildConfig.DEFAULT_UPDATE_REPO })
             .apply()
     }
@@ -206,7 +209,8 @@ class ConfigStore(context: Context) {
         forwards: String? = null,
         sshHost: String? = null,
         sshPort: Int? = null,
-        sshUser: String? = null
+        sshUser: String? = null,
+        vpnPackage: String? = null
     ) {
         val editor = prefs.edit()
         if (forwards != null) {
@@ -215,6 +219,7 @@ class ConfigStore(context: Context) {
         if (sshHost != null) editor.putString("t3SshHost", sshHost.trim())
         if (sshPort != null) editor.putInt("t3SshPort", if (sshPort in 1..65535) sshPort else 0)
         if (sshUser != null) editor.putString("t3SshUser", sshUser.trim())
+        if (vpnPackage != null) editor.putString("t3VpnPackage", vpnPackage.trim())
         editor.apply()
     }
 
@@ -355,6 +360,7 @@ class ConfigStore(context: Context) {
             t3SshHost = if (obj.has("t3SshHost")) obj.optString("t3SshHost", cur.t3SshHost) else cur.t3SshHost,
             t3SshPort = if (obj.has("t3SshPort")) obj.optInt("t3SshPort", cur.t3SshPort) else cur.t3SshPort,
             t3SshUser = if (obj.has("t3SshUser")) obj.optString("t3SshUser", cur.t3SshUser) else cur.t3SshUser,
+            t3VpnPackage = if (obj.has("t3VpnPackage")) obj.optString("t3VpnPackage", cur.t3VpnPackage) else cur.t3VpnPackage,
             updateRepo = if (obj.has("updateRepo")) obj.optString("updateRepo", cur.updateRepo) else cur.updateRepo
         )
         save(updated)

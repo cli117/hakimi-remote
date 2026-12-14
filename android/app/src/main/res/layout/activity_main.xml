@@ -729,7 +729,7 @@
                             android:id="@+id/tvAutoFlClashSub"
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
-                            android:text="对「嘿 Gemini」、侧滑管家、打开主界面均生效"
+                            android:text="仅平板本机模式与本机管家生效（不干扰远程 SSH 与 T3 隧道）"
                             android:textColor="@color/apple_label_secondary"
                             android:textSize="12sp" />
                     </LinearLayout>

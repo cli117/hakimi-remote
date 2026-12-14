@@ -254,6 +254,7 @@ ssh <JUMP_USER>@<JUMP_HOST> "ss -ltn | grep -E '13773|13774'"
    - 仅连 1 台经中转机的电脑：`3773:13773`
    - 同时连 2 台电脑（A + B）：`3773:13773,3774:13774`
    - **SSH 主机 / 端口 / 用户**：如果已在首页配过中转机（`jumpHost`），**直接留空自动复用**；否则单独填写 `<JUMP_HOST>` / `22` / `<JUMP_USER>`。
+   - **前置内网 VPN（自动识别 / 可选指定）**：App 会自动通过 Android 系统发现本机已安装的非代理类 VPN 应用（如企业内网 VPN / Tailscale / WireGuard 等）。打开「哈基米远程」主界面、远程 SSH 模式和 T3 隧道均**不会**自动抢占 FlClash；若点击「启动 T3」时内网主机暂不可达且 FlClash 正在运行，会自动静默关闭 FlClash 并复探（如在公司内网 Wi-Fi 下可直接连通）；若仍需内网 VPN，会自动进入等待态，**直接右上下滑系统控制中心点内网 VPN 快捷开关**（或点弹窗「打开内网 VPN」）即可在连通后自动建好 T3 隧道并拉起 T3 Code。
 3. 也可以直接在首页点击 **「粘贴 JSON 导入」** 一次性写入 T3 配置（同样可把 `t3SshHost`/`t3SshUser` 省略以复用 `jumpHost`）：
    ```json
    {"t3Forwards":"3773:13773,3774:13774","t3SshHost":"<JUMP_HOST>","t3SshPort":22,"t3SshUser":"<JUMP_USER>"}
@@ -292,6 +293,7 @@ ssh -fNT -o BatchMode=yes -o ExitOnForwardFailure=yes \
 | 隧道显示已连接，但 T3 App 一直重连 / `Connection refused` | 登录中转机执行 `ss -ltn \| grep 1377` 确认目标电脑的反向隧道仍在线，并在目标电脑确认 T3 服务端正在监听 `127.0.0.1:3773`。 |
 | 目标电脑弹窗 `This T3 home is unavailable` | 同一台电脑不能同时对默认目录运行 `t3 service` 与桌面端；若改用桌面端请先执行 `t3 service uninstall`。 |
 | T3 调用模型报 `User location is not supported` 或网络超时 | 检查目标电脑 T3 进程是否继承了本地代理环境变量（`HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY=127.0.0.1,localhost`），`launchd` 服务需写入 plist。 |
+| 点击「启动 T3」提示内网不可达 / 与代理 VPN 互斥 | Android 同一时刻仅允许一个 VPN 激活；若开着 FlClash，App 会自动静默关闭 FlClash 并进入等待态，此时直接右上下滑控制中心点内网 VPN 开关（或点弹窗的「打开 \<内网 VPN\>」），连上后后台会自动建好 T3 隧道并拉起 T3 Code（也可在「端口与主机配置」里手动指定前置内网 VPN 应用）。 |
 | 手机切后台后隧道断开 / 用完想彻底释放 | 长连建议在系统设置将「哈基米远程」电池策略设为「无限制」；用完后在通知栏点「断开」即可彻底退出前台服务。 |
 
 ---
