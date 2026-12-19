@@ -197,8 +197,8 @@ val syncGatewayAssets = tasks.register("syncGatewayAssets") {
     }
 }
 
-val appVersionName = (project.findProperty("hakimiVersionName") as String?)?.trim().takeUnless { it.isNullOrEmpty() } ?: "1.4.5"
-val appVersionCode = (project.findProperty("hakimiVersionCode") as String?)?.trim()?.toIntOrNull() ?: 10405
+val appVersionName = (project.findProperty("hakimiVersionName") as String?)?.trim().takeUnless { it.isNullOrEmpty() } ?: "1.4.6"
+val appVersionCode = (project.findProperty("hakimiVersionCode") as String?)?.trim()?.toIntOrNull() ?: 10406
 val defaultUpdateRepo = (project.findProperty("hakimiUpdateRepo") as String?)?.trim().takeUnless { it.isNullOrEmpty() } ?: "cli117/hakimi-remote"
 
 val releaseKeystorePath = System.getenv("HAKIMI_KEYSTORE_PATH")?.trim().orEmpty()
