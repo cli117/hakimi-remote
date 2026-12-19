@@ -202,4 +202,47 @@ class T3TunnelConfigTest {
         assertFalse(withoutStop.contains("已自动关闭 FlClash"))
         assertTrue(withoutStop.contains("右上下滑"))
     }
+
+    @Test
+    fun reconnectBackoff_isStrictlyBoundedAndStopsAfterMaxAttempts() {
+        assertNull(T3TunnelService.computeReconnectDelaySec(0))
+        assertEquals(3L, T3TunnelService.computeReconnectDelaySec(1))
+        assertEquals(6L, T3TunnelService.computeReconnectDelaySec(2))
+        assertEquals(10L, T3TunnelService.computeReconnectDelaySec(3))
+        assertEquals(15L, T3TunnelService.computeReconnectDelaySec(4))
+        assertNull(T3TunnelService.computeReconnectDelaySec(T3TunnelService.MAX_RECONNECT_ATTEMPTS + 1))
+        assertNull(T3TunnelService.computeReconnectDelaySec(99))
+    }
+
+    @Test
+    fun shouldRetryReconnect_stopsImmediatelyOnAuthFailureAndAtLimit() {
+        val timeoutErr = SocketTimeoutException("connect timed out")
+        assertTrue(T3TunnelService.shouldRetryReconnect(1, timeoutErr))
+        assertTrue(T3TunnelService.shouldRetryReconnect(T3TunnelService.MAX_RECONNECT_ATTEMPTS, timeoutErr))
+        assertFalse(T3TunnelService.shouldRetryReconnect(T3TunnelService.MAX_RECONNECT_ATTEMPTS + 1, timeoutErr))
+
+        assertTrue(T3TunnelService.isNonRetryableSshError(RuntimeException("Auth fail for methods 'publickey'")))
+        assertTrue(T3TunnelService.isNonRetryableSshError(RuntimeException("USERAUTH fail")))
+        assertTrue(T3TunnelService.isNonRetryableSshError(RuntimeException("invalid privatekey")))
+        assertFalse(T3TunnelService.shouldRetryReconnect(1, RuntimeException("Auth fail")))
+        assertFalse(T3TunnelService.isNonRetryableSshError(timeoutErr))
+    }
+
+    @Test
+    fun shouldAcceptCommandSeq_rejectsStaleStartSupersededByStop() {
+        assertTrue(T3TunnelService.shouldAcceptCommandSeq(intentSeq = 0L, latestSeq = 5L))
+        assertTrue(T3TunnelService.shouldAcceptCommandSeq(intentSeq = 5L, latestSeq = 5L))
+        assertTrue(T3TunnelService.shouldAcceptCommandSeq(intentSeq = 6L, latestSeq = 5L))
+        assertFalse(T3TunnelService.shouldAcceptCommandSeq(intentSeq = 4L, latestSeq = 5L))
+    }
+
+    @Test
+    fun looksLikeIntranetUnreachable_classifiesNetworkVsAuthAndPublicHosts() {
+        assertTrue(T3TunnelService.looksLikeIntranetUnreachable("10.1.2.3", SocketTimeoutException("connect timed out")))
+        assertTrue(T3TunnelService.looksLikeIntranetUnreachable("10.1.2.3", NoRouteToHostException("No route to host")))
+        assertTrue(T3TunnelService.looksLikeIntranetUnreachable("10.1.2.3", ConnectException("Connection refused")))
+        assertFalse(T3TunnelService.looksLikeIntranetUnreachable("10.1.2.3", RuntimeException("Auth fail")))
+        assertFalse(T3TunnelService.looksLikeIntranetUnreachable("relay.example.com", SocketTimeoutException("connect timed out")))
+        assertFalse(T3TunnelService.looksLikeIntranetUnreachable("10.1.2.3", null))
+    }
 }

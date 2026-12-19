@@ -31,8 +31,10 @@ import java.util.Locale
 import java.util.Properties
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
+import java.util.concurrent.Future
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 
 enum class TunnelPhase {
     DISCONNECTED,
@@ -60,8 +62,10 @@ class SshTunnelService : Service() {
         const val TERMUX_RUN_COMMAND_PERMISSION = "com.termux.permission.RUN_COMMAND"
         const val TERMUX_LOCAL_START_SCRIPT = "/data/data/com.termux/files/home/.hakimi-local/start.sh"
         const val TERMUX_LOCAL_UPDATE_SCRIPT = "/data/data/com.termux/files/home/.hakimi-local/update.sh"
+        private const val EXTRA_COMMAND_SEQ = "extra_command_seq"
         private const val CHANNEL_ID = "hakimi_ssh_tunnel_channel"
         private const val NOTIF_ID = 18081
+        private const val SSH_CONNECT_TIMEOUT_MS = 12_000
 
         @Volatile
         var snapshot: TunnelSnapshot = TunnelSnapshot()
@@ -71,6 +75,10 @@ class SshTunnelService : Service() {
         var lastDisconnectWasManual: Boolean = false
             private set
 
+        @Volatile
+        private var activeInstance: SshTunnelService? = null
+
+        private val commandSeq = AtomicLong(0L)
         private val listeners = CopyOnWriteArrayList<(TunnelSnapshot) -> Unit>()
         private val logRing = ArrayDeque<String>(60)
 
@@ -84,7 +92,10 @@ class SshTunnelService : Service() {
         }
 
         fun startTunnel(context: Context) {
-            val intent = Intent(context, SshTunnelService::class.java).setAction(ACTION_START)
+            val seq = commandSeq.incrementAndGet()
+            val intent = Intent(context, SshTunnelService::class.java)
+                .setAction(ACTION_START)
+                .putExtra(EXTRA_COMMAND_SEQ, seq)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 context.startForegroundService(intent)
             } else {
@@ -93,8 +104,40 @@ class SshTunnelService : Service() {
         }
 
         fun stopTunnel(context: Context) {
-            val intent = Intent(context, SshTunnelService::class.java).setAction(ACTION_STOP)
-            context.startService(intent)
+            val appCtx = context.applicationContext
+            lastDisconnectWasManual = true
+            commandSeq.incrementAndGet()
+            cancelNotification(appCtx)
+            val inst = activeInstance
+            if (inst != null) {
+                inst.requestImmediateStop("已手动断开连接", stopServiceSelf = true)
+            } else if (shouldResetSnapshotOnDestroy(snapshot.phase)) {
+                publish(
+                    phase = TunnelPhase.DISCONNECTED,
+                    message = "已手动断开连接",
+                    localPort = 0,
+                    logLine = "已手动断开连接"
+                )
+            }
+            try {
+                appCtx.stopService(Intent(appCtx, SshTunnelService::class.java))
+            } catch (_: Throwable) {
+            }
+        }
+
+        internal fun cancelNotification(context: Context) {
+            try {
+                context.getSystemService(NotificationManager::class.java)?.cancel(NOTIF_ID)
+            } catch (_: Throwable) {
+            }
+        }
+
+        internal fun shouldResetSnapshotOnDestroy(phase: TunnelPhase): Boolean {
+            return phase == TunnelPhase.CONNECTED || phase == TunnelPhase.CONNECTING
+        }
+
+        internal fun shouldAcceptCommandSeq(intentSeq: Long, latestSeq: Long): Boolean {
+            return intentSeq <= 0L || intentSeq >= latestSeq
         }
 
         fun hasTermuxRunCommandPermission(context: Context): Boolean {
@@ -400,7 +443,9 @@ class SshTunnelService : Service() {
     }
 
     private val executor = Executors.newSingleThreadExecutor()
+    private val teardownExecutor = Executors.newCachedThreadPool()
     private val watchdogExec = Executors.newSingleThreadScheduledExecutor()
+    private val ioTracker = TunnelIoTracker()
 
     @Volatile
     private var jumpSession: Session? = null
@@ -409,10 +454,21 @@ class SshTunnelService : Service() {
     private var targetSession: Session? = null
 
     @Volatile
+    private var currentWorkFuture: Future<*>? = null
+
+    @Volatile
     private var watchdogFuture: ScheduledFuture<*>? = null
+
+    @Volatile
+    private var isForegroundActive: Boolean = false
+
+    @Volatile
+    private var destroyed: Boolean = false
 
     override fun onCreate() {
         super.onCreate()
+        destroyed = false
+        activeInstance = this
         createNotificationChannel()
         try {
             val cfg = ConfigStore(this).load()
@@ -428,31 +484,116 @@ class SshTunnelService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    private fun isGenerationCurrent(gen: Long): Boolean {
+        return !destroyed && !lastDisconnectWasManual && ioTracker.isCurrent(gen)
+    }
+
+    private fun dispatchTeardownBefore(minKeepGen: Long) {
+        try {
+            teardownExecutor.execute {
+                ioTracker.abortIoBefore(minKeepGen)
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+    internal fun requestImmediateStop(reason: String, stopServiceSelf: Boolean = true) {
+        lastDisconnectWasManual = true
+        val stopGen = ioTracker.invalidate()
+        watchdogFuture?.cancel(true)
+        watchdogFuture = null
+        currentWorkFuture?.cancel(true)
+        currentWorkFuture = null
+        targetSession = null
+        jumpSession = null
+        isForegroundActive = false
+        try {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+        } catch (_: Throwable) {
+        }
+        cancelNotification(this)
+        if (snapshot.phase != TunnelPhase.DISCONNECTED || snapshot.message != reason || snapshot.localPort != 0) {
+            publish(
+                phase = TunnelPhase.DISCONNECTED,
+                message = reason,
+                localPort = 0,
+                logLine = reason
+            )
+        }
+        dispatchTeardownBefore(stopGen)
+        if (stopServiceSelf) {
+            try {
+                stopSelf()
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
-                lastDisconnectWasManual = true
-                executor.execute {
-                    disconnectInternal("已手动断开连接")
-                    stopForeground(STOP_FOREGROUND_REMOVE)
-                    stopSelf()
-                }
+                commandSeq.incrementAndGet()
+                requestImmediateStop("已手动断开连接", stopServiceSelf = true)
             }
             ACTION_START -> {
+                val seq = intent.getLongExtra(EXTRA_COMMAND_SEQ, 0L)
+                if (!shouldAcceptCommandSeq(seq, commandSeq.get())) {
+                    promoteForeground("正在断开连接…")
+                    requestImmediateStop("已手动断开连接", stopServiceSelf = true)
+                    return START_NOT_STICKY
+                }
                 lastDisconnectWasManual = false
+                watchdogFuture?.cancel(true)
+                watchdogFuture = null
+                val gen = ioTracker.beginGeneration()
+                currentWorkFuture?.cancel(true)
+                targetSession = null
+                jumpSession = null
+                dispatchTeardownBefore(gen)
                 val cfg = ConfigStore(this).load()
                 val fgText = if (cfg.isLocalMode()) "正在启动平板本机哈基米引擎…" else "正在建立加密 SSH 隧道…"
                 promoteForeground(fgText)
-                executor.execute { connectFlow() }
+                try {
+                    currentWorkFuture = executor.submit { connectFlow(gen) }
+                } catch (_: Throwable) {
+                }
+            }
+            else -> {
+                if (!isForegroundActive && snapshot.phase != TunnelPhase.CONNECTED) {
+                    cancelNotification(this)
+                    stopSelf(startId)
+                }
             }
         }
         return START_NOT_STICKY
     }
 
     override fun onDestroy() {
-        disconnectInternal("服务已停止")
+        destroyed = true
+        if (activeInstance === this) {
+            activeInstance = null
+        }
+        val endGen = ioTracker.invalidate()
+        watchdogFuture?.cancel(true)
+        watchdogFuture = null
+        currentWorkFuture?.cancel(true)
+        currentWorkFuture = null
+        targetSession = null
+        jumpSession = null
+        isForegroundActive = false
+        cancelNotification(this)
+        if (shouldResetSnapshotOnDestroy(snapshot.phase)) {
+            publish(
+                phase = TunnelPhase.DISCONNECTED,
+                message = "服务已停止",
+                localPort = 0,
+                logLine = "服务已停止"
+            )
+        }
+        dispatchTeardownBefore(endGen)
         executor.shutdownNow()
         watchdogExec.shutdownNow()
+        teardownExecutor.shutdown()
         super.onDestroy()
     }
 
@@ -463,12 +604,30 @@ class SshTunnelService : Service() {
         } else {
             startForeground(NOTIF_ID, notif)
         }
+        isForegroundActive = true
     }
 
-    private fun updateNotification(text: String) {
+    private fun updateNotificationIfCurrent(gen: Long, text: String) {
+        if (!isGenerationCurrent(gen) || !isForegroundActive) return
         try {
             val nm = getSystemService(NotificationManager::class.java)
-            nm?.notify(NOTIF_ID, buildNotification(text))
+            if (isGenerationCurrent(gen) && isForegroundActive) {
+                nm?.notify(NOTIF_ID, buildNotification(text))
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun finishAndStopService(gen: Long) {
+        if (!ioTracker.isCurrent(gen)) return
+        isForegroundActive = false
+        try {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+        } catch (_: Throwable) {
+        }
+        cancelNotification(this)
+        try {
+            stopSelf()
         } catch (_: Throwable) {
         }
     }
@@ -490,8 +649,8 @@ class SshTunnelService : Service() {
             this, 0, openIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
-        val stopIntent = Intent(this, SshTunnelService::class.java).setAction(ACTION_STOP)
-        val stopPending = PendingIntent.getService(
+        val stopIntent = Intent(this, TunnelActionReceiver::class.java).setAction(ACTION_STOP)
+        val stopPending = PendingIntent.getBroadcast(
             this, 1, stopIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
@@ -524,13 +683,22 @@ class SshTunnelService : Service() {
         }
     }
 
-    private fun disconnectInternal(reason: String, isError: Boolean = false) {
+    private fun disconnectInternal(gen: Long, reason: String, isError: Boolean = false) {
+        if (!ioTracker.isCurrent(gen)) return
         watchdogFuture?.cancel(true)
         watchdogFuture = null
-        try { targetSession?.disconnect() } catch (_: Throwable) {}
-        try { jumpSession?.disconnect() } catch (_: Throwable) {}
+        val ts = targetSession
+        val js = jumpSession
         targetSession = null
         jumpSession = null
+        if (ts != null) {
+            ioTracker.untrackSession(ts)
+            TunnelIoTracker.disconnectQuietly(ts)
+        }
+        if (js != null) {
+            ioTracker.untrackSession(js)
+            TunnelIoTracker.disconnectQuietly(js)
+        }
         publish(
             phase = if (isError) TunnelPhase.ERROR else TunnelPhase.DISCONNECTED,
             message = reason,
@@ -539,29 +707,27 @@ class SshTunnelService : Service() {
         )
     }
 
-    private fun connectFlow() {
-        disconnectInternal("正在重置旧连接…")
+    private fun connectFlow(gen: Long) {
+        if (!isGenerationCurrent(gen)) return
+        disconnectInternal(gen, "正在重置旧连接…")
         val cfg = ConfigStore(this).load()
         if (cfg.isLocalMode()) {
-            connectLocalModeFlow(cfg)
+            connectLocalModeFlow(gen, cfg)
             return
         }
         if (cfg.privateKeyPem.isBlank()) {
-            disconnectInternal("请先生成或导入 Ed25519 SSH 私钥", isError = true)
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf()
+            disconnectInternal(gen, "请先生成或导入 Ed25519 SSH 私钥", isError = true)
+            finishAndStopService(gen)
             return
         }
         if (cfg.useJumpHost && (cfg.jumpHost.isBlank() || cfg.jumpUser.isBlank())) {
-            disconnectInternal("请填写中转机地址与用户名", isError = true)
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf()
+            disconnectInternal(gen, "请填写中转机地址与用户名", isError = true)
+            finishAndStopService(gen)
             return
         }
         if (cfg.targetHost.isBlank() || cfg.targetUser.isBlank()) {
-            disconnectInternal("请填写目标 Mac 地址与用户名", isError = true)
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf()
+            disconnectInternal(gen, "请填写目标 Mac 地址与用户名", isError = true)
+            finishAndStopService(gen)
             return
         }
 
@@ -571,6 +737,8 @@ class SshTunnelService : Service() {
             message = "初始化加密引擎…",
             logLine = "启动 SSH 连接流程"
         )
+        var localJumpSession: Session? = null
+        var localTargetSession: Session? = null
         try {
             KeyGenUtil.ensureBouncyCastleAndJsch()
             val jsch = JSch()
@@ -588,18 +756,33 @@ class SshTunnelService : Service() {
             val connectTargetPort: Int
 
             if (cfg.useJumpHost) {
+                if (!isGenerationCurrent(gen)) return
                 publish(
                     phase = TunnelPhase.CONNECTING,
                     message = "第 1 跳：连接中转机 (${cfg.jumpHost}:${cfg.jumpPort})…",
                     logLine = "Hop 1 -> ${cfg.jumpUser}@${cfg.jumpHost}:${cfg.jumpPort}"
                 )
+                val hop1Sf = ioTracker.createConnectSocketFactory(gen, SSH_CONNECT_TIMEOUT_MS)
                 val js = jsch.getSession(cfg.jumpUser, cfg.jumpHost, cfg.jumpPort).apply {
                     setConfig(sshProps)
+                    setSocketFactory(hop1Sf)
                     serverAliveInterval = 20_000
                     serverAliveCountMax = 3
                 }
-                js.connect(12_000)
+                localJumpSession = js
+                if (!ioTracker.trackSession(gen, js)) return
                 jumpSession = js
+                try {
+                    js.connect(SSH_CONNECT_TIMEOUT_MS)
+                } finally {
+                    hop1Sf.releaseConnectSockets()
+                }
+                if (!isGenerationCurrent(gen)) {
+                    ioTracker.untrackSession(js)
+                    TunnelIoTracker.disconnectQuietly(js)
+                    if (jumpSession === js) jumpSession = null
+                    return
+                }
                 val hopPort = js.setPortForwardingL("127.0.0.1", 0, cfg.targetHost, cfg.targetPort)
                 publish(logLine = "Hop 1 已连通，中转本地端口 127.0.0.1:$hopPort -> ${cfg.targetHost}:${cfg.targetPort}")
                 connectTargetHost = "127.0.0.1"
@@ -607,6 +790,15 @@ class SshTunnelService : Service() {
             } else {
                 connectTargetHost = cfg.targetHost
                 connectTargetPort = cfg.targetPort
+            }
+
+            if (!isGenerationCurrent(gen)) {
+                localJumpSession?.let {
+                    ioTracker.untrackSession(it)
+                    TunnelIoTracker.disconnectQuietly(it)
+                    if (jumpSession === it) jumpSession = null
+                }
+                return
             }
 
             val targetStepMsg = if (cfg.useJumpHost) {
@@ -619,18 +811,45 @@ class SshTunnelService : Service() {
                 message = targetStepMsg,
                 logLine = "${if (cfg.useJumpHost) "Hop 2" else "Direct"} -> ${cfg.targetUser}@$connectTargetHost:$connectTargetPort"
             )
+            val hop2Sf = ioTracker.createConnectSocketFactory(gen, SSH_CONNECT_TIMEOUT_MS)
             val ts = jsch.getSession(cfg.targetUser, connectTargetHost, connectTargetPort).apply {
                 setConfig(sshProps)
+                setSocketFactory(hop2Sf)
                 serverAliveInterval = 20_000
                 serverAliveCountMax = 3
             }
-            ts.connect(12_000)
+            localTargetSession = ts
+            if (!ioTracker.trackSession(gen, ts)) {
+                localJumpSession?.let {
+                    ioTracker.untrackSession(it)
+                    TunnelIoTracker.disconnectQuietly(it)
+                    if (jumpSession === it) jumpSession = null
+                }
+                return
+            }
             targetSession = ts
+            try {
+                ts.connect(SSH_CONNECT_TIMEOUT_MS)
+            } finally {
+                hop2Sf.releaseConnectSockets()
+            }
+            if (!isGenerationCurrent(gen)) {
+                ioTracker.untrackSession(ts)
+                TunnelIoTracker.disconnectQuietly(ts)
+                if (targetSession === ts) targetSession = null
+                localJumpSession?.let {
+                    ioTracker.untrackSession(it)
+                    TunnelIoTracker.disconnectQuietly(it)
+                    if (jumpSession === it) jumpSession = null
+                }
+                return
+            }
 
             val localPort = ts.setPortForwardingL("127.0.0.1", 0, "127.0.0.1", cfg.remoteGatewayPort)
             publish(logLine = "端口映射就绪：127.0.0.1:$localPort -> 目标 Mac 127.0.0.1:${cfg.remoteGatewayPort}")
 
             var health = probeGatewayHealth(localPort)
+            if (!isGenerationCurrent(gen)) return
             val bundled = loadBundledGateway(this)
             val expectedHash = bundled?.second.orEmpty()
             val remoteHash = health?.optString("gatewayHash", "").orEmpty()
@@ -651,10 +870,12 @@ class SshTunnelService : Service() {
                     logLine = "$actionLabel (hash=${expectedHash.take(12)}, port=${cfg.remoteGatewayPort})"
                 )
                 syncAndRestartRemoteGateway(ts, cfg.remoteGatewayPort, bundled.first)
+                if (!isGenerationCurrent(gen)) return
                 health = null
                 for (attempt in 1..14) {
-                    Thread.sleep(500)
+                    if (!ioTracker.interruptibleSleep(gen, 500L)) return
                     val probe = probeGatewayHealth(localPort)
+                    if (!isGenerationCurrent(gen)) return
                     if (probe != null) {
                         val h = probe.optString("gatewayHash", "")
                         health = probe
@@ -663,6 +884,7 @@ class SshTunnelService : Service() {
                 }
             }
 
+            if (!isGenerationCurrent(gen)) return
             if (health == null) {
                 throw IllegalStateException("SSH 隧道已通，但目标 Mac 127.0.0.1:${cfg.remoteGatewayPort} 伴侣网关无响应，请查看目标 Mac /tmp/hakimi-remote-gateway.log")
             }
@@ -680,6 +902,7 @@ class SshTunnelService : Service() {
                 "已连上网关 $hostLabel（等待目标 Mac 启动 哈基米.app）"
             }
 
+            if (!isGenerationCurrent(gen)) return
             publish(
                 phase = TunnelPhase.CONNECTED,
                 connectionMode = ConfigStore.MODE_SSH,
@@ -689,17 +912,28 @@ class SshTunnelService : Service() {
                 lsVersion = lsVer,
                 logLine = "网关探活成功：$statusMsg (http://127.0.0.1:$localPort/)"
             )
-            updateNotification(statusMsg)
-            startWatchdog()
+            updateNotificationIfCurrent(gen, statusMsg)
+            startWatchdog(gen, localJumpSession, ts)
         } catch (e: Throwable) {
+            localTargetSession?.let {
+                ioTracker.untrackSession(it)
+                TunnelIoTracker.disconnectQuietly(it)
+                if (targetSession === it) targetSession = null
+            }
+            localJumpSession?.let {
+                ioTracker.untrackSession(it)
+                TunnelIoTracker.disconnectQuietly(it)
+                if (jumpSession === it) jumpSession = null
+            }
+            if (!isGenerationCurrent(gen)) return
             val errMsg = "连接失败：${e.message ?: e.javaClass.simpleName}"
-            disconnectInternal(errMsg, isError = true)
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf()
+            disconnectInternal(gen, errMsg, isError = true)
+            finishAndStopService(gen)
         }
     }
 
-    private fun connectLocalModeFlow(cfg: TunnelConfig) {
+    private fun connectLocalModeFlow(gen: Long, cfg: TunnelConfig) {
+        if (!isGenerationCurrent(gen)) return
         if (cfg.autoStartFlClash && !FlClashAutoStarter.isVpnActive(this) && FlClashAutoStarter.isFlClashInstalled(this)) {
             publish(
                 phase = TunnelPhase.CONNECTING,
@@ -712,6 +946,7 @@ class SshTunnelService : Service() {
                 maxWaitMs = 4_500L,
                 modeOverride = ConfigStore.MODE_LOCAL
             )
+            if (!isGenerationCurrent(gen)) return
             publish(logLine = if (ready) "FlClash VPN 代理已就绪" else "已触发 FlClash，继续建立连接…")
         }
         val port = cfg.localGatewayPort.coerceIn(1, 65535)
@@ -728,6 +963,7 @@ class SshTunnelService : Service() {
             val expectedGatewayHash = bundled?.second.orEmpty()
             val expectedRuntimeHash = bundledLocalRuntime?.second.orEmpty()
             var health = probeGatewayHealth(port)
+            if (!isGenerationCurrent(gen)) return
             val alreadyLive = health != null &&
                 health.optString("mode", "") == "local" &&
                 health.optBoolean("hubAlive", false)
@@ -753,6 +989,7 @@ class SshTunnelService : Service() {
                     false
                 }
 
+                if (!isGenerationCurrent(gen)) return
                 if (!synced) {
                     publish(
                         phase = TunnelPhase.CONNECTING,
@@ -770,8 +1007,9 @@ class SshTunnelService : Service() {
                     }
                 }
                 for (attempt in 1..30) {
-                    Thread.sleep(650)
+                    if (!ioTracker.interruptibleSleep(gen, 650L)) return
                     val probe = probeGatewayHealth(port)
+                    if (!isGenerationCurrent(gen)) return
                     if (probe != null) {
                         health = probe
                         val syncedUpToDate = !needsLocalGatewaySync(probe, expectedGatewayHash, expectedRuntimeHash)
@@ -780,6 +1018,7 @@ class SshTunnelService : Service() {
                 }
             }
 
+            if (!isGenerationCurrent(gen)) return
             if (health == null) {
                 throw IllegalStateException(
                     "平板本机网关 127.0.0.1:$port 未响应。请确认 Termux 已授予 RUN_COMMAND 权限且已配置 ~/.hakimi-local/start.sh"
@@ -804,45 +1043,47 @@ class SshTunnelService : Service() {
                 lsVersion = lsVer,
                 logLine = "平板本机模式就绪：$statusMsg (http://127.0.0.1:$port/)"
             )
-            updateNotification(statusMsg)
-            startLocalWatchdog(port)
+            updateNotificationIfCurrent(gen, statusMsg)
+            startLocalWatchdog(gen, port)
         } catch (e: Throwable) {
+            if (!isGenerationCurrent(gen)) return
             val errMsg = "本机模式启动失败：${e.message ?: e.javaClass.simpleName}"
-            disconnectInternal(errMsg, isError = true)
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf()
+            disconnectInternal(gen, errMsg, isError = true)
+            finishAndStopService(gen)
         }
     }
 
-    private fun startLocalWatchdog(port: Int) {
+    private fun startLocalWatchdog(gen: Long, port: Int) {
         watchdogFuture?.cancel(true)
         var consecutiveFailures = 0
         watchdogFuture = watchdogExec.scheduleWithFixedDelay({
+            if (!isGenerationCurrent(gen)) return@scheduleWithFixedDelay
             if (snapshot.phase != TunnelPhase.CONNECTED || snapshot.connectionMode != ConfigStore.MODE_LOCAL) return@scheduleWithFixedDelay
             val probe = probeGatewayHealth(port)
+            if (!isGenerationCurrent(gen)) return@scheduleWithFixedDelay
             if (probe != null) {
                 consecutiveFailures = 0
             } else {
                 consecutiveFailures++
                 if (consecutiveFailures >= 3) {
-                    disconnectInternal("平板本机网关已停止响应，请重新连接", isError = true)
-                    stopForeground(STOP_FOREGROUND_REMOVE)
-                    stopSelf()
+                    disconnectInternal(gen, "平板本机网关已停止响应，请重新连接", isError = true)
+                    finishAndStopService(gen)
                 }
             }
         }, 10, 10, TimeUnit.SECONDS)
     }
 
-    private fun startWatchdog() {
+    private fun startWatchdog(gen: Long, expectedJump: Session?, expectedTarget: Session) {
         watchdogFuture?.cancel(true)
         watchdogFuture = watchdogExec.scheduleWithFixedDelay({
+            if (!isGenerationCurrent(gen)) return@scheduleWithFixedDelay
             val ts = targetSession
             val js = jumpSession
-            val alive = (ts != null && ts.isConnected) && (js == null || js.isConnected)
+            val alive = (ts === expectedTarget && ts.isConnected) &&
+                (expectedJump == null || (js === expectedJump && js.isConnected))
             if (!alive && snapshot.phase == TunnelPhase.CONNECTED) {
-                disconnectInternal("SSH 隧道已断开，请点击重新连接", isError = true)
-                stopForeground(STOP_FOREGROUND_REMOVE)
-                stopSelf()
+                disconnectInternal(gen, "SSH 隧道已断开，请点击重新连接", isError = true)
+                finishAndStopService(gen)
             }
         }, 5, 5, TimeUnit.SECONDS)
     }

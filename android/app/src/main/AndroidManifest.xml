@@ -150,6 +150,10 @@
             </intent-filter>
         </service>
 
+        <receiver
+            android:name=".TunnelActionReceiver"
+            android:exported="false" />
+
         <service
             android:name=".SshTunnelService"
             android:exported="false"
